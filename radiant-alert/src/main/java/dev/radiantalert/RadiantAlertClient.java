@@ -91,7 +91,7 @@ import java.util.stream.Stream;
  * go and deal with them for you.
  *
  *  /radiantalert ultraspace   switch on everything that runs by itself: auto-catch, wormholes, auto-clean, auto-Hoopa and rejoin
- *  /radiantalert areazero     rides Ursaluna with the Zygarde Cube in hand around Area Zero hunting dowsing spots, plus auto-catch and
+ *  /radiantalert areazero     rides Ursaluna around Area Zero hunting dowsing spots (Zygarde Cube in the inventory), plus auto-catch and
  *                             auto-clean; after a catch you stay in the same spot (no home teleport),
  *                             after a clean-up you warp back with /warp center<N>
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
@@ -589,7 +589,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     areaZeroMode = true;
                     autoCatchEnabled = true;
                     autoCleanEnabled = true;
-                    say(c, "Area Zero mode ON (everything else is off): I'll get on Ursaluna with the Zygarde Cube in hand and ride around looking for dowsing spots, "
+                    say(c, "Area Zero mode ON (everything else is off): I'll get on Ursaluna and ride around looking for dowsing spots (keep the Zygarde Cube in your inventory), "
                         + "catch radiants/shinies and clean up. After a catch I stay where I am (no home teleport); "
                         + "after a clean-up I warp back with /" + warpCommand() + ". Stop with /radiantalert stop.");
                     return 1;
@@ -3641,6 +3641,10 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     /** Runs on the network thread: pick out what a scan cares about and hand it to the main thread. */
     private void scanPacket(Object msg, Info info) {
+        if (msg instanceof CustomPayloadS2CPacket cps && areaZeroMode
+                && cps.payload().getId().id().toString().equals("cobblemon:ride_stamina_update")) {
+            readStaminaPacket(cps.payload());
+        }
         String kind = null;
         String key = null;
         String text = null;
@@ -3676,6 +3680,38 @@ public class RadiantAlertClient implements ClientModInitializer {
         });
     }
 
+    /** The ridden Pokémon's stamina (0..1), from the ride_stamina_update packet: sprinting uses it up. */
+    private void readStaminaPacket(Object payload) {
+        try {
+            StringBuilder dump = new StringBuilder();
+            double chosen = Double.NaN;
+            double firstFloat = Double.NaN;
+            for (Class<?> k = payload.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+                for (Field f : k.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(payload);
+                    dump.append(f.getName()).append('=').append(v).append(' ');
+                    if (v instanceof Number n && !(v instanceof Integer) && !(v instanceof Long)) {
+                        if (Double.isNaN(firstFloat)) firstFloat = n.doubleValue();
+                        if (f.getName().toLowerCase(Locale.ROOT).contains("stamina")) chosen = n.doubleValue();
+                    }
+                }
+            }
+            double v = !Double.isNaN(chosen) ? chosen : firstFloat;
+            if (!Double.isNaN(v)) {
+                mountStamina = v > 1.5 ? v / 100.0 : v;
+                mountStaminaAt = System.currentTimeMillis();
+            }
+            if (staminaLogs++ < 8) {
+                final String text = dump + "-> " + v;
+                MinecraftClient.getInstance().execute(() -> autoLog("STAMINA packet: " + text));
+            }
+        } catch (Throwable ignored) {
+            // not readable
+        }
+    }
+
     /** Main thread: handle one thing the server sent. */
     private void scanRecord(String kind, String key, String text, double[] pos) {
         if (!scanning && !areaZeroMode) return;
@@ -3705,6 +3741,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         scanFoundAt = 0;
         String dist = client.player == null ? "" : String.format(" (%.1f blocks away)", client.player.getPos().distanceTo(spot));
         if (isNew) {
+            autoLog("DOWSE the spawn spot is at " + xyz(spot) + dist);
             scanLog("DOWSING spawn spot " + xyz(spot) + dist);
             if (scanEstimate != null) {
                 scanLog(String.format("The rough position from the bar was %.1f blocks off", Math.hypot(scanEstimate.x - spot.x, scanEstimate.z - spot.z)));
@@ -3742,6 +3779,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             scanBars.remove(id);
             if (!was) return;
             boolean reached = lastP >= 0.8;
+            autoLog("DOWSE the bar is gone: " + (reached ? "reached the spot" : "out of range"));
             scanLog(String.format("BAR %s removed after %.1fs %s", shortId, life,
                 reached ? "- you reached the spot" : "- you went out of range (about 98 blocks from the spot)"));
             scanBarActive = false;
@@ -3765,6 +3803,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             bar.dowsing = bar.name.matches("!{0,3}");
             scanLog("BAR " + shortId + " added name=\"" + bar.name + "\" colour=" + bar.color + (bar.dowsing ? " (the dowsing bar)" : ""));
             if (bar.dowsing) {
+                autoLog("DOWSE the dowsing bar appeared");
                 scanSamples.clear();                                        // a new run: forget the old readings
                 scanEstimate = null;
                 scanBarProgress = -1;
@@ -3880,11 +3919,12 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
         double spread = Math.sqrt(var / cnt);
-        if (spread > 35) { scanEstimate = null; return; }                  // still too many places fit: no estimate (and never a stale one)
+        if (spread > 45) { scanEstimate = null; return; }                  // still too many places fit: no estimate (and never a stale one)
         Vec3d old = scanEstimate;
         scanEstimate = new Vec3d(cx, client.player.getY(), cz);
         scanEstimateErr = spread;
         if (old == null || Math.hypot(old.x - cx, old.z - cz) > 12) {
+            autoLog(String.format("DOWSE estimate from the bar %s (spread %.0f blocks, %d reading(s))", xyz(scanEstimate), spread, scanSamples.size()));
             scanLog(String.format("ESTIMATE from the bar (log only) %s (spread %.0f blocks, %d reading(s))", xyz(scanEstimate), spread, scanSamples.size()));
         }
     }
@@ -3970,7 +4010,15 @@ public class RadiantAlertClient implements ClientModInitializer {
     private Vec3d dPlanGoal = null;
     private double dStuckX = 0, dStuckZ = 0;
     private boolean dUseSteer = false;
-    private int dAlignTicks = 0;
+    private int dAlignTicks = 0, dCollideTicks = 0, dMarginBonus = 0;
+    private long dMarginBonusUntil = 0, dTrendHandled = 0, dHeadingChangedAt = 0, dLastStateLog = 0, dLostUntil = 0;
+    private double dHeading = 0;            // chasing the bar: which way we are going (a yaw in radians; forward = (-sin, cos))
+    private boolean dSprinting = false, dBarWasActive = false;
+    private volatile double mountStamina = -1;       // 0..1 from the ride_stamina_update packet (-1 = not seen)
+    private volatile long mountStaminaAt = 0;
+    private int staminaLogs = 0;
+    /** How much room a ridden Ursaluna needs (the size read from the entity was not reliable): free blocks each side / above the ground. */
+    private static final int RIDE_MARGIN = 1, RIDE_HEIGHT = 4;
     private final Set<Long> dBlocked = new HashSet<>();
 
     private static boolean inAreaZero(MinecraftClient client) {
@@ -3982,28 +4030,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         return itemIdOf(s).contains("zygarde_cube") || itemNameOf(s).toLowerCase(Locale.ROOT).contains("zygarde cube");
     }
 
-    /** Puts the Zygarde Cube in your hand (swapped into the hotbar if it is in the inventory). False if you don't have one. */
-    private boolean holdZygardeCube(MinecraftClient client, ClientPlayerEntity player) {
-        int found = -1;
+    private static boolean hasZygardeCube(ClientPlayerEntity player) {
         for (int i = 0; i < 36; i++) {
-            if (isZygardeCube(player.getInventory().getStack(i))) { found = i; break; }
+            if (isZygardeCube(player.getInventory().getStack(i))) return true;
         }
-        if (found < 0) return false;
-        if (found < 9) {
-            if (player.getInventory().selectedSlot != found) player.getInventory().selectedSlot = found;
-            return true;
-        }
-        int target = -1;
-        for (int i = 0; i < 9; i++) {
-            if (player.getInventory().getStack(i).isEmpty()) { target = i; break; }
-        }
-        if (target < 0) target = player.getInventory().selectedSlot;
-        if (client.interactionManager != null) {
-            client.interactionManager.clickSlot(player.playerScreenHandler.syncId, found, target, SlotActionType.SWAP, player);
-        }
-        player.getInventory().selectedSlot = target;
-        autoLog("DOWSE Zygarde Cube moved from inventory slot " + found + " into the hotbar (slot " + (target + 1) + ")");
-        return true;
+        return false;
     }
 
     /** Sends Ursaluna out and gets on it, using the same machinery as the shoulder routine (the wheel's "ride" button). */
@@ -4062,7 +4093,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             dowseCubeWarned = false;
             dowseRideRetryAt = 0;
             autoLog(String.format("DOWSE start: exploring around %.0f, %.0f (radius %.0f)", dowseOriginX, dowseOriginZ, DOWSE_RADIUS));
-            say(client, "Area Zero: getting on Ursaluna with the Zygarde Cube in hand and looking for dowsing spots. Stop with /radiantalert stop.");
+            say(client, "Area Zero: getting on Ursaluna and looking for dowsing spots (the Zygarde Cube stays in your inventory). Stop with /radiantalert stop.");
         }
         task = Task.DOWSE;
         dTicks = 0;
@@ -4156,10 +4187,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
 
-        // the Zygarde Cube stays in hand
-        if (dTicks % 20 == 7 && !holdZygardeCube(client, player) && !dowseCubeWarned) {
+        // the Zygarde Cube only has to be in the inventory
+        if (dTicks == 15 && !dowseCubeWarned && !hasZygardeCube(player)) {
             dowseCubeWarned = true;
-            say(client, "No Zygarde Cube found in your inventory - looking without it.");
+            say(client, "No Zygarde Cube in your inventory - the dowsing bar may not show up without it.");
         }
 
         // Ursaluna: get on (again) when not riding
@@ -4180,6 +4211,13 @@ public class RadiantAlertClient implements ClientModInitializer {
             dowseSpotWaitSince = 0;
         }
 
+        if (dBarWasActive && !scanBarActive && scanFoundAt == 0 && scanExact == null) {      // the bar vanished before we got there
+            dLostUntil = now + 10000;
+            dHeading = Math.toRadians((mount != null ? mount.getYaw() : player.getYaw()) + 180.0);
+            dowseGoal = null;
+            autoLog("DOWSE the bar went out of range - turning back");
+        }
+        dBarWasActive = scanBarActive;
         // what to head for: the exact spawn spot, else where the bar says it is, else keep exploring
         Vec3d goal;
         double arrive;
@@ -4193,16 +4231,44 @@ public class RadiantAlertClient implements ClientModInitializer {
             arrive = 6;
             mode = "bar";
         } else if (scanBarActive) {
-            // the bar is there but no position yet: ride sideways so the readings come from different places
+            // the bar is there but no position yet: keep going while it says warmer, turn when it says colder
             mode = "probe";
-            arrive = 8;
-            if (dowseGoal == null || !"probe".equals(dMode) || now - dowseGoalAt > 8000
-                    || Math.hypot(dowseGoal.x - base.x, dowseGoal.z - base.z) < 8) {
-                double yaw = Math.toRadians(mount != null ? mount.getYaw() : player.getYaw());
-                double fx = -Math.sin(yaw);
-                double fz = Math.cos(yaw);
-                dProbeSign = -dProbeSign;
-                dowseGoal = new Vec3d(base.x + (-fz * dProbeSign + fx * 0.4) * 45, base.y, base.z + (fx * dProbeSign + fz * 0.4) * 45);
+            arrive = 10;
+            boolean newGoal = dowseGoal == null || !"probe".equals(dMode);
+            if (!"probe".equals(dMode)) {
+                dHeading = Math.toRadians(mount != null ? mount.getYaw() : player.getYaw());
+                dTrendHandled = scanTrendAt;
+                dHeadingChangedAt = now;
+            }
+            if (scanTrendAt > dTrendHandled) {
+                dTrendHandled = scanTrendAt;
+                dHeadingChangedAt = now;
+                if (scanBarPrevProgress >= 0 && scanBarProgress < scanBarPrevProgress) {          // colder: turn well away from this way
+                    dHeading += (1.9 + Math.random() * 0.5) * dProbeSign;
+                    dProbeSign = -dProbeSign;
+                    newGoal = true;
+                    autoLog(String.format("DOWSE colder (%.1f -> %.1f): turning", scanBarPrevProgress, scanBarProgress));
+                } else if (scanBarPrevProgress >= 0) {
+                    autoLog(String.format("DOWSE warmer (%.1f -> %.1f): keeping on", scanBarPrevProgress, scanBarProgress));
+                }
+            }
+            if (now - dHeadingChangedAt > 7000) {                                                  // same level for a long time: sweep sideways
+                dHeading += 0.9 * dProbeSign;
+                dHeadingChangedAt = now;
+                newGoal = true;
+            }
+            if (dowseGoal != null && Math.hypot(dowseGoal.x - base.x, dowseGoal.z - base.z) < 25) newGoal = true;
+            if (newGoal) {
+                dowseGoal = new Vec3d(base.x - Math.sin(dHeading) * 70, base.y, base.z + Math.cos(dHeading) * 70);
+                dowseGoalAt = now;
+            }
+            goal = dowseGoal;
+        } else if (now < dLostUntil) {
+            // the bar went away without reaching the spot (out of range): go back the way we came
+            mode = "return";
+            arrive = 10;
+            if (!"return".equals(dMode) || dowseGoal == null) {
+                dowseGoal = new Vec3d(base.x - Math.sin(dHeading) * 60, base.y, base.z + Math.cos(dHeading) * 60);
                 dowseGoalAt = now;
             }
             goal = dowseGoal;
@@ -4233,13 +4299,19 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
 
+        if (now - dLastStateLog > 2500 && (scanBarActive || scanExact != null)) {
+            dLastStateLog = now;
+            autoLog(String.format("DOWSE %s: bar %.1f, spot %s, estimate %s, %.0f blocks to the goal, stamina %.2f", mode, scanBarProgress,
+                scanExact == null ? "none" : xyz(scanExact), scanEstimate == null ? "none" : xyz(scanEstimate),
+                Math.hypot(goal.x - base.x, goal.z - base.z), mountStamina));
+        }
         int result = dowseWalk(client, player, goal, arrive);
         switch (result) {
             case 1 -> {                                                      // arrived
                 if ("wander".equals(mode)) {
                     dowseVisited.add(cellKey(goal.x, goal.z));
                     dowseGoal = null;
-                } else if ("probe".equals(mode)) {
+                } else if ("probe".equals(mode) || "return".equals(mode)) {
                     dowseGoal = null;
                 } else if ("bar".equals(mode)) {                             // at the estimate but no particle: ride around it
                     autoLog("DOWSE reached the bar estimate without seeing the spot - probing around it");
@@ -4284,16 +4356,13 @@ public class RadiantAlertClient implements ClientModInitializer {
         dPlanGoal = goal;
         int margin = 0;
         int height = 2;
-        if (mount != null) {
-            margin = MathHelper.clamp((int) Math.ceil((mount.getWidth() - 1.0) / 2.0), 0, 2);
-            height = MathHelper.clamp((int) Math.ceil(player.getBoundingBox().maxY - mount.getY()), 2, 5);
+        if (mount != null) {                      // a ridden Ursaluna: use fixed room (the entity's own size was not reliable), more after bumps
+            long nowMs = System.currentTimeMillis();
+            if (nowMs > dMarginBonusUntil) dMarginBonus = 0;
+            margin = MathHelper.clamp(Math.max(RIDE_MARGIN, (int) Math.ceil((mount.getWidth() - 1.0) / 2.0)) + dMarginBonus, 0, 3);
+            height = MathHelper.clamp(Math.max(RIDE_HEIGHT, (int) Math.ceil(player.getBoundingBox().maxY - mount.getY())), 2, 6);
         }
         Plan plan = new Pathfinder(client.world, player, goal, goal.y + 1.6, false, dBlocked, dangerZones(client), margin, height, base).search();
-        if (plan.status() == Status.FAIL && (margin > 0 || height > 2)) {     // no room for something that big there: allow a tighter fit
-            plan = new Pathfinder(client.world, player, goal, goal.y + 1.6, false, dBlocked, dangerZones(client),
-                Math.max(0, margin - 1), Math.max(2, height - 1), base).search();
-            autoLog("DOWSE no roomy route - tried a tighter one: " + plan.status());
-        }
         if (dPlanCount++ % 10 == 0 || plan.status() == Status.FAIL) {
             autoLog("DOWSE plan " + plan.status() + " steps=" + plan.nodes().size() + " margin=" + margin + " height=" + height);
         }
@@ -4391,6 +4460,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                 dPath = List.of();
                 dReplanIn = 0;
                 releaseKeys(client);
+                if (dStuckStrikes >= 2) {                      // there is not enough room here: ask for more room from now on
+                    dMarginBonus = 1;
+                    dMarginBonusUntil = System.currentTimeMillis() + 90000;
+                }
                 if (dStuckStrikes % 2 == 0) {
                     dBackTicks = 30;
                     dProbeSign = -dProbeSign;
@@ -4404,7 +4477,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             dStuckStrikes = 0;
         }
 
-        // steer toward the waypoint
+        // steer toward the waypoint: the camera (a ridden Pokémon turns with it); A and D are never used
         double dx = wp.getX() + 0.5 - base.x;
         double dz = wp.getZ() + 0.5 - base.z;
         float desiredYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0f;
@@ -4412,23 +4485,57 @@ public class RadiantAlertClient implements ClientModInitializer {
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
-        // A and D do not steer a ridden Pokémon - it turns with the camera - so only W (and S to back out) are ever used
-        if (Math.abs(err) < 55) dAlignTicks = 0;
+        if (Math.abs(err) < 35) dAlignTicks = 0;
         else dAlignTicks++;
-        boolean forward = Math.abs(err) < 55 || dAlignTicks > 40;      // if it never lines up, go anyway after 2 seconds
+        boolean forward = Math.abs(err) < 35 || dAlignTicks > 40;      // if it never lines up, go anyway after 2 seconds
 
         Entity mover = mount != null ? mount : player;
         Vec3d vel = mover.getVelocity();
         boolean barely = vel.x * vel.x + vel.z * vel.z < 0.0025;
+
+        // bumped into something: avoid the squares ahead, back up a little and plan again (and ask for more room)
+        if (mover.horizontalCollision && forward && barely) dCollideTicks++;
+        else dCollideTicks = Math.max(0, dCollideTicks - 1);
+        if (dCollideTicks > 10) {
+            dCollideTicks = 0;
+            double len = Math.max(0.001, Math.hypot(dx, dz));
+            for (double reach = 1.5; reach <= 3.5; reach += 1.0) {
+                dBlocked.add(BlockPos.asLong(MathHelper.floor(base.x + dx / len * reach), MathHelper.floor(base.y + 0.05),
+                    MathHelper.floor(base.z + dz / len * reach)));
+            }
+            dPath = List.of();
+            dReplanIn = 0;
+            dBackTicks = 12;
+            dMarginBonus = 1;
+            dMarginBonusUntil = System.currentTimeMillis() + 90000;
+            autoLog(String.format("DOWSE bumped into something at %.1f, %.1f", base.x, base.z));
+            releaseKeys(client);
+            return 0;
+        }
+
+        // sprint while there is stamina (start above 50 %, stop below 10 %); without stamina information 4 s on, 4 s off
+        boolean sprint = false;
+        if (mount != null && forward && Math.abs(err) < 12 && !mover.horizontalCollision) {
+            double st = mountStamina;
+            if (st >= 0 && System.currentTimeMillis() - mountStaminaAt < 15000) {
+                dSprinting = dSprinting ? st > 0.10 : st > 0.50;
+            } else {
+                dSprinting = (dTicks / 80) % 2 == 0;
+            }
+            sprint = dSprinting;
+        } else {
+            dSprinting = false;
+        }
+
         double dy = wp.getY() - base.y;
         boolean jump = mover.isOnGround()
-            && ((dy > 0.6 && Math.hypot(dx, dz) < 2.5) || (mover.horizontalCollision && barely && forward));
+            && ((dy > 0.6 && Math.hypot(dx, dz) < 2.5) || (mover.horizontalCollision && barely && forward && dCollideTicks < 1));
 
         client.options.forwardKey.setPressed(forward);
         client.options.backKey.setPressed(false);
         client.options.leftKey.setPressed(false);
         client.options.rightKey.setPressed(false);
-        client.options.sprintKey.setPressed(false);
+        client.options.sprintKey.setPressed(sprint);
         client.options.jumpKey.setPressed(jump);
         keysHeld = true;
         return 0;

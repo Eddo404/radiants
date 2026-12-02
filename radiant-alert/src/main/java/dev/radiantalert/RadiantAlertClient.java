@@ -4165,6 +4165,242 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
+    /**
+     * Route planner for a ridden Pokémon. It works from the real blocks around it: a square is only usable if there is solid
+     * ground under it, room for the mount all round it (a few blocks each side) and above it, no water or other liquid at all
+     * near it, and ground under the sides too (so no edges). Squares next to trees and walls cost extra, so routes keep to open
+     * ground. The route is searched all the way to the goal, so it goes round things instead of into them.
+     */
+    private static final class RideNav {
+        record Result(int status, List<BlockPos> nodes) { }      // 0 = complete route, 1 = part of the way, 2 = none, 3 = already there
+
+        private static final class N {
+            final int x, y, z;
+            final double g, f;
+            final N parent;
+            N(int x, int y, int z, double g, double f, N parent) {
+                this.x = x; this.y = y; this.z = z; this.g = g; this.f = f; this.parent = parent;
+            }
+        }
+
+        private static final int[][] DIRS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+        private final ClientWorld world;
+        private final int margin, height;
+        private final List<double[]> avoid;
+        private final Set<Long> blocked;
+        private final Map<Long, Byte> kindCache = new HashMap<>();
+        private final Map<Long, Boolean> nodeCache = new HashMap<>();
+        private final Map<Long, Double> softCache = new HashMap<>();
+
+        RideNav(ClientWorld world, int margin, int height, List<double[]> avoid, Set<Long> blocked) {
+            this.world = world;
+            this.margin = margin;
+            this.height = height;
+            this.avoid = avoid;
+            this.blocked = blocked;
+        }
+
+        /** 0 = free to be in, 1 = solid ground (a full block), 2 = water / lava / fire / anything harmful, 3 = solid but not ground (fences...). */
+        private byte kind(int x, int y, int z) {
+            long key = BlockPos.asLong(x, y, z);
+            Byte cached = kindCache.get(key);
+            if (cached != null) return cached;
+            BlockPos pos = new BlockPos(x, y, z);
+            BlockState state = world.getBlockState(pos);
+            byte k;
+            if (Pathfinder.dangerous(state) || !state.getFluidState().isEmpty()) {
+                k = 2;
+            } else {
+                VoxelShape shape = state.getCollisionShape(world, pos);
+                if (shape.isEmpty() || shape.getMax(Direction.Axis.Y) <= 0.1) k = 0;
+                else if (shape.getMax(Direction.Axis.Y) <= 1.0001) k = 1;
+                else k = 3;
+            }
+            kindCache.put(key, k);
+            return k;
+        }
+
+        /** Can the mount be here (feet in this square)? */
+        private boolean nodeOk(int x, int y, int z) {
+            long key = BlockPos.asLong(x, y, z);
+            Boolean cached = nodeCache.get(key);
+            if (cached != null) return cached;
+            boolean ok = !blocked.contains(key) && kind(x, y - 1, z) == 1;
+            for (int dx = -margin; dx <= margin && ok; dx++) {
+                for (int dz = -margin; dz <= margin && ok; dz++) {
+                    for (int dy = 0; dy < height && ok; dy++) {
+                        if (kind(x + dx, y + dy, z + dz) != 0) ok = false;
+                    }
+                }
+            }
+            int wr = margin + 1;                                       // no water close by (keeps off shores), nothing harmful underneath
+            for (int dx = -wr; dx <= wr && ok; dx++) {
+                for (int dz = -wr; dz <= wr && ok; dz++) {
+                    if (kind(x + dx, y - 1, z + dz) == 2 || kind(x + dx, y, z + dz) == 2) ok = false;
+                }
+            }
+            int[][] sides = {{margin + 1, 0}, {-(margin + 1), 0}, {0, margin + 1}, {0, -(margin + 1)}};
+            for (int[] d : sides) {                                    // ground close below on all four sides: not at the edge of a drop
+                if (!ok) break;
+                boolean floor = false;
+                for (int dy = 1; dy <= 3 && !floor; dy++) {
+                    if (kind(x + d[0], y - dy, z + d[1]) == 1) floor = true;
+                }
+                if (!floor) ok = false;
+            }
+            nodeCache.put(key, ok);
+            return ok;
+        }
+
+        /** Extra cost for squares near trees / walls (a few blocks away) and for squares near wild Pokémon. */
+        private double soft(int x, int y, int z) {
+            long key = BlockPos.asLong(x, y, z);
+            Double cached = softCache.get(key);
+            if (cached != null) return cached;
+            int r = margin + 2;
+            int[][] dirs = {{r, 0}, {-r, 0}, {0, r}, {0, -r}, {r, r}, {r, -r}, {-r, r}, {-r, -r}};
+            int solid = 0;
+            for (int[] d : dirs) {
+                if (kind(x + d[0], y + 1, z + d[1]) != 0) solid++;
+            }
+            double cost = solid * 0.6;
+            for (double[] zone : avoid) {
+                if (Math.hypot(x + 0.5 - zone[0], z + 0.5 - zone[1]) < zone[2]) cost += zone[3];
+            }
+            softCache.put(key, cost);
+            return cost;
+        }
+
+        private boolean transitFree(int x, int y, int z) {
+            for (int dy = 0; dy < height; dy++) {
+                if (kind(x, y + dy, z) != 0) return false;
+            }
+            return true;
+        }
+
+        /** Where the route starts: the mount's square, or the nearest usable one if it is standing somewhere tight. */
+        private int[] findStart(int sx, int sy, int sz) {
+            if (nodeOk(sx, sy, sz)) return new int[]{sx, sy, sz};
+            for (int r = 1; r <= 5; r++) {
+                int[] best = null;
+                double bestD = Double.MAX_VALUE;
+                for (int dx = -r; dx <= r; dx++) {
+                    for (int dz = -r; dz <= r; dz++) {
+                        if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                        for (int dy = 1; dy >= -2; dy--) {
+                            if (nodeOk(sx + dx, sy + dy, sz + dz)) {
+                                double d = dx * dx + dz * dz + dy * dy;
+                                if (d < bestD) { bestD = d; best = new int[]{sx + dx, sy + dy, sz + dz}; }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (best != null) return best;
+            }
+            return null;
+        }
+
+        Result search(Vec3d startPos, Vec3d goal, double goalR, int maxNodes) {
+            int[] start = findStart(MathHelper.floor(startPos.x), MathHelper.floor(startPos.y + 0.05), MathHelper.floor(startPos.z));
+            if (start == null) return new Result(2, List.of());
+            double gx = goal.x;
+            double gz = goal.z;
+            double gy = goal.y;
+            boolean far = goalR > 5;
+            double h0 = Math.max(0, Math.hypot(start[0] + 0.5 - gx, start[2] + 0.5 - gz) - goalR);
+            PriorityQueue<N> open = new PriorityQueue<>(Comparator.comparingDouble(n -> n.f));
+            Map<Long, Double> bestG = new HashMap<>();
+            N first = new N(start[0], start[1], start[2], 0, 1.4 * h0, null);
+            open.add(first);
+            bestG.put(BlockPos.asLong(start[0], start[1], start[2]), 0.0);
+            N best = first;
+            double bestH = Math.hypot(first.x + 0.5 - gx, first.z + 0.5 - gz);
+            double startH = bestH;
+            int expanded = 0;
+            while (!open.isEmpty() && expanded < maxNodes) {
+                N cur = open.poll();
+                Double known = bestG.get(BlockPos.asLong(cur.x, cur.y, cur.z));
+                if (known != null && cur.g > known + 1e-9) continue;
+                expanded++;
+                double hd = Math.hypot(cur.x + 0.5 - gx, cur.z + 0.5 - gz);
+                if (hd <= goalR && Math.abs(cur.y - gy) <= (far ? 25 : 5)) {
+                    return new Result(cur.parent == null ? 3 : 0, simplify(build(cur)));
+                }
+                if (hd < bestH) { bestH = hd; best = cur; }
+                for (int[] d : DIRS) {
+                    int nx = cur.x + d[0];
+                    int nz = cur.z + d[1];
+                    boolean diag = d[0] != 0 && d[1] != 0;
+                    if (diag && !(nodeOk(cur.x + d[0], cur.y, cur.z) && nodeOk(cur.x, cur.y, cur.z + d[1]))) continue;   // no cutting corners
+                    int ny;
+                    double extra = 0;
+                    if (nodeOk(nx, cur.y, nz)) {
+                        ny = cur.y;
+                    } else if (kind(cur.x, cur.y + height, cur.z) == 0 && nodeOk(nx, cur.y + 1, nz)) {
+                        ny = cur.y + 1;                                   // a step up: avoided where possible
+                        extra = 6;
+                    } else {
+                        ny = Integer.MIN_VALUE;
+                        for (int drop = 1; drop <= 3; drop++) {
+                            if (nodeOk(nx, cur.y - drop, nz) && transitFree(nx, cur.y, nz)) { ny = cur.y - drop; extra = 1.5 * drop; break; }
+                        }
+                        if (ny == Integer.MIN_VALUE) continue;
+                    }
+                    double ng = cur.g + (diag ? 1.414 : 1.0) + extra + soft(nx, ny, nz);
+                    long nk = BlockPos.asLong(nx, ny, nz);
+                    Double kg = bestG.get(nk);
+                    if (kg != null && kg <= ng) continue;
+                    bestG.put(nk, ng);
+                    double nh = Math.max(0, Math.hypot(nx + 0.5 - gx, nz + 0.5 - gz) - goalR);
+                    open.add(new N(nx, ny, nz, ng, ng + 1.4 * nh, cur));
+                }
+            }
+            if (best != first && startH - bestH > 12) return new Result(1, simplify(build(best)));   // not all the way, but clearly closer
+            return new Result(2, List.of());
+        }
+
+        private static List<BlockPos> build(N end) {
+            List<BlockPos> out = new ArrayList<>();
+            for (N n = end; n != null; n = n.parent) out.add(new BlockPos(n.x, n.y, n.z));
+            Collections.reverse(out);
+            return out;
+        }
+
+        /** Keeps only the points where the route has to turn: a straight stretch is kept as one segment if the mount fits all along it. */
+        private List<BlockPos> simplify(List<BlockPos> raw) {
+            if (raw.size() <= 2) return raw;
+            List<BlockPos> out = new ArrayList<>();
+            out.add(raw.get(0));
+            int i = 0;
+            while (i < raw.size() - 1) {
+                int furthest = i + 1;
+                for (int j = i + 1; j < raw.size() && j <= i + 40; j++) {
+                    if (raw.get(j).getY() != raw.get(i).getY()) break;
+                    if (!segmentClear(raw.get(i), raw.get(j))) break;
+                    furthest = j;
+                }
+                out.add(raw.get(furthest));
+                i = furthest;
+            }
+            return out;
+        }
+
+        private boolean segmentClear(BlockPos a, BlockPos b) {
+            double ax = a.getX() + 0.5;
+            double az = a.getZ() + 0.5;
+            double len = Math.hypot(b.getX() - a.getX(), b.getZ() - a.getZ());
+            int steps = Math.max(1, (int) Math.ceil(len / 0.5));
+            for (int k = 0; k <= steps; k++) {
+                double t = (double) k / steps;
+                int cx = MathHelper.floor(ax + (b.getX() + 0.5 - ax) * t);
+                int cz = MathHelper.floor(az + (b.getZ() + 0.5 - az) * t);
+                if (!nodeOk(cx, a.getY(), cz)) return false;
+            }
+            return true;
+        }
+    }
+
     // ============================== Area Zero: ride Ursaluna and hunt dowsing spots ==============================
     //
     // /radiantalert areazero: send out Ursaluna and get on it (the "ride" button in the same wheel as "shoulder"), hold the
@@ -4203,6 +4439,9 @@ public class RadiantAlertClient implements ClientModInitializer {
     private Vec3d dLastBarPos = null, dLastEstimate = null, dReturnTo = null;
     private ScanBar dLastBarRef = null;
     private double dLegHeading = 0, dLegStartLevel = -1;
+    private RideNav dNav = null;                           // the route planner for the hunt (and its cache of what the blocks are)
+    private long dNavAt = 0, dNoRouteSince = 0, dDirectUntil = 0;
+    private int dNavMargin = -1, dNavHeight = -1, dNavBlocked = -1, dRelaxLevel = 0;
     private int dLegFailRounds = 0;
     private Pathfinder dChecker = null;                    // the last route search: also used to look ahead for walls and water
     private Vec3d dSearchCenter = null;     // searching in circles round where the bar pointed to
@@ -4213,7 +4452,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private volatile long mountStaminaAt = 0;
     private int staminaLogs = 0;
     /** How much room a ridden Ursaluna needs (the size read from the entity was not reliable): free blocks each side / above the ground. */
-    private static final int RIDE_MARGIN = 2, RIDE_HEIGHT = 3;
+    private static final int RIDE_MARGIN = 1, RIDE_HEIGHT = 3;
     private final Set<Long> dBlocked = new HashSet<>();
 
     private static boolean inAreaZero(MinecraftClient client) {
@@ -4474,6 +4713,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         double arrive;
         double direct = 0;
         boolean lock = false;
+        boolean noRoute = false;
         double goalRadius = 6;
         dPlanTight = false;
         if ("spot".equals(mode)) {
@@ -4548,11 +4788,9 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             if (dowseGoal != null) {
                 goal = dowseGoal;
-            } else {
-                double yaw = Math.toRadians(mount != null ? mount.getYaw() : player.getYaw());
-                goal = new Vec3d(base.x - Math.sin(yaw) * 40, base.y, base.z + Math.cos(yaw) * 40);
-                direct = 1000;
-                lock = false;
+            } else {                           // no route to any of them yet: stay put (never ride blind), the next one is tried next tick
+                goal = base;
+                noRoute = true;
             }
         } else if ("return".equals(mode)) {
             // the bar went away without reaching the spot (out of range): one planned route back to where it was last seen
@@ -4596,13 +4834,28 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             if (dowseGoal != null) {
                 goal = dowseGoal;
-            } else {                           // no route yet: keep going straight (never stand still) while the next one is tried
-                double yaw = Math.toRadians(mount != null ? mount.getYaw() : player.getYaw());
-                goal = new Vec3d(base.x - Math.sin(yaw) * 40, base.y, base.z + Math.cos(yaw) * 40);
-                direct = 1000;
-                lock = false;
+            } else {                           // no route to any of them yet: stay put (never ride blind), the next one is tried next tick
+                goal = base;
+                noRoute = true;
             }
         }
+        if (noRoute) {
+            // nothing found: after a while allow less room, and if even that finds nothing warp back (it is probably boxed in)
+            if (dNoRouteSince == 0) dNoRouteSince = now;
+            long waited = now - dNoRouteSince;
+            dRelaxLevel = waited > 14000 ? 2 : waited > 6000 ? 1 : 0;
+            if (waited > 25000) {
+                dNoRouteSince = 0;
+                dRelaxLevel = 0;
+                say(client, "No route anywhere from here - warping back to /" + warpCommand() + ".");
+                sendWarpCenter(client);
+            }
+            releaseKeys(client);
+            return;
+        }
+        dNoRouteSince = 0;
+        dRelaxLevel = 0;
+        if (now < dDirectUntil && "spot".equals(mode)) direct = 14;          // no route to the spot at all: the last stretch straight at it
         if (!"wander".equals(mode) && now - dowseTrackStart > 240000) {      // followed one for 4 minutes without result: forget it
             autoLog("DOWSE gave up following " + mode);
             if (scanActiveBar != null) {
@@ -4667,6 +4920,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             case 2 -> {                                                      // no route found at all (it keeps heading for the goal meanwhile)
                 autoLog("DOWSE no route to the " + mode + " goal");
+                if ("spot".equals(mode)) dDirectUntil = now + 8000;
                 if (!"spot".equals(mode) && !"bar".equals(mode) && !"search".equals(mode)) {
                     if ("wander".equals(mode) && dowseGoal != null) dowseBadCells.add(cellKey(dowseGoal.x, dowseGoal.z));
                     dowseGoal = null;
@@ -4693,7 +4947,7 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     /**
      * Plans a route for the hunt: 0 = route found (dPlanPartial says whether it only goes part of the way), 1 = already there,
-     * 2 = no route. The route avoids water completely, keeps well clear of walls and drops, and prefers open ground. With
+     * 2 = no route. The route is searched through the real blocks: it keeps clear of walls, trees, edges and ALL water. With
      * relax, a route that cannot be found is looked for again with less room (only when it is truly needed).
      */
     private int dowsePlan(MinecraftClient client, ClientPlayerEntity player, Vec3d goal, Vec3d base, Entity mount, double goalRadius,
@@ -4705,32 +4959,35 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (mount != null) {                      // a ridden Ursaluna: fixed room (the entity's own size was not reliable), more after bumps
             long nowMs = System.currentTimeMillis();
             if (nowMs > dMarginBonusUntil) dMarginBonus = 0;
-            margin = MathHelper.clamp(Math.max(RIDE_MARGIN, (int) Math.ceil((mount.getWidth() - 1.0) / 2.0)) + dMarginBonus
-                - (dCandFails >= 6 ? 1 : 0), 0, 3);                       // (a little less if nothing at all could be found)
+            margin = MathHelper.clamp(Math.max(RIDE_MARGIN, (int) Math.ceil((mount.getWidth() - 1.0) / 2.0)) + dMarginBonus - dRelaxLevel, 0, 3);
             height = MathHelper.clamp(Math.max(RIDE_HEIGHT, (int) Math.ceil(player.getBoundingBox().maxY - mount.getY())), 2, 6);
-            if (dPlanTight) {                     // the last stretch to a spot: it has to get close, so less room is asked for
-                margin = Math.min(margin, 1);
-                height = 3;
-            }
+            if (dPlanTight) margin = Math.min(margin, 1);
         }
-        Pathfinder pf = new Pathfinder(client.world, player, goal, goal.y + 1.6, false, dBlocked, dangerZones(client),
-            margin, height, base, true, goalRadius);
-        Plan plan = pf.search();
-        for (int m2 = margin - 1; relax && mount != null && plan.status() == Status.FAIL && m2 >= 0; m2--) {
-            pf = new Pathfinder(client.world, player, goal, goal.y + 1.6, false, dBlocked, dangerZones(client), m2, height, base, true, goalRadius);
-            plan = pf.search();
-            autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: " + plan.status());
+        int maxNodes = relax ? 22000 : 12000;
+        long nowMs2 = System.currentTimeMillis();
+        if (dNav == null || nowMs2 - dNavAt > 8000 || margin != dNavMargin || height != dNavHeight || dBlocked.size() != dNavBlocked) {
+            dNav = new RideNav(client.world, margin, height, dangerZones(client), new HashSet<>(dBlocked));
+            dNavAt = nowMs2;
+            dNavMargin = margin;
+            dNavHeight = height;
+            dNavBlocked = dBlocked.size();
         }
-        dChecker = pf;
-        dPlanPartial = plan.status() == Status.PARTIAL;
-        if (dPlanCount++ % 10 == 0 || plan.status() == Status.FAIL) {
-            autoLog("DOWSE plan " + plan.status() + " steps=" + plan.nodes().size() + " margin=" + margin + " height=" + height);
+        RideNav.Result r = dNav.search(base, goal, goalRadius, maxNodes);
+        for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= 0; m2--) {
+            RideNav tighter = new RideNav(client.world, m2, height, dangerZones(client), new HashSet<>(dBlocked));
+            r = tighter.search(base, goal, goalRadius, maxNodes);
+            autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: status " + r.status());
         }
-        switch (plan.status()) {
-            case AT_GOAL -> { dPath = List.of(); dPathIndex = 0; return 1; }
-            case PATH, PARTIAL -> { dPath = plan.nodes(); dPathIndex = 0; return 0; }
-            default -> { dPath = List.of(); dPathIndex = 0; return 2; }
+        dPlanPartial = r.status() == 1;
+        if (dPlanCount++ % 10 == 0 || r.status() == 2) {
+            autoLog("DOWSE plan status " + r.status() + " points=" + r.nodes().size() + " margin=" + margin + " height=" + height
+                + String.format(" from %.0f, %.0f to %.0f, %.0f", base.x, base.z, goal.x, goal.z));
         }
+        if (r.status() == 3) { dPath = List.of(); dPathIndex = 0; return 1; }
+        if (r.status() == 0 || r.status() == 1) { dPath = r.nodes(); dPathIndex = 0; return 0; }
+        dPath = List.of();
+        dPathIndex = 0;
+        return 2;
     }
 
     /** The point of the segment a-b (in x / z) closest to p. */
@@ -4744,14 +5001,13 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     /**
-     * Rides (or walks) along a fully planned route, exactly as planned: the camera follows a point 8 blocks ahead ON the route
-     * (so it turns smoothly and stays on it) at a limited turning speed. It does not react to what is ahead - the route was
-     * planned from the real blocks with room to spare - and it does not change its goal: it only plans the same route again
-     * if it gets pushed well off it or bumps into something. A / D are never pressed (they do not steer a ridden Pokémon).
+     * Rides (or walks) along a planned route. The camera follows a point a few blocks ahead ON the route, at a limited turning
+     * speed; at a corner it aims at the corner itself, so it never cuts across it. It does not ride without a route: while one
+     * is being found it stays put. It does not change its goal: it only plans the same route again if it is pushed well off the
+     * route or bumps into something. A / D are never pressed (they do not steer a ridden Pokémon).
      * lockRoute: ride the route to its end (that is the arrival).
-     * directRadius > 0: closer than that to the goal it drives straight at it instead of planning (also used while a route
-     * is being found, so it never stands still).
-     * Returns 0 = on the way, 1 = arrived, 2 = no route found at all (still moving), 3 = stuck for good.
+     * directRadius > 0: closer than that to the goal it drives straight at it (only the last stretch to a spot with no route).
+     * Returns 0 = on the way, 1 = arrived, 2 = no route found at all, 3 = stuck for good.
      */
     private int dowseWalk(MinecraftClient client, ClientPlayerEntity player, Vec3d goal, double arriveRadius, double directRadius,
                           boolean lockRoute, double goalRadius) {
@@ -4796,7 +5052,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                 int status = dowsePlan(client, player, goal, base, mount, goalRadius, !lockRoute);
                 if (status == 1) return 1;
                 if (status == 2) {
-                    if (++dFailedPlans >= 4) {
+                    if (++dFailedPlans >= 3) {
                         dFailedPlans = 0;
                         result = 2;
                     }
@@ -4806,13 +5062,14 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
 
-        // follow the route: the point 8 blocks ahead of where the mount is on it
+        // follow the route
         double tx = goal.x;
         double tz = goal.z;
         double ty = base.y;
         double nextHd = 99;
         double nextDy = 0;
         double crossTrack = 0;
+        boolean cornerSoon = false;
         boolean havePath = !direct && !dPath.isEmpty() && dPathIndex < dPath.size();
         if (havePath) {
             int n = dPath.size();
@@ -4826,6 +5083,16 @@ public class RadiantAlertClient implements ClientModInitializer {
                 double d = Math.hypot(base.x - pr[0], base.z - pr[1]);
                 if (d < bestD) { bestD = d; bestI = i; bestProj = pr; }
             }
+            if (bestI + 1 < n - 1) {                                  // at the corner already: on to the next stretch
+                BlockPos v = dPath.get(bestI + 1);
+                if (Math.hypot(base.x - (v.getX() + 0.5), base.z - (v.getZ() + 0.5)) < 1.5) {
+                    bestI++;
+                    BlockPos pa = dPath.get(bestI);
+                    BlockPos pb = dPath.get(Math.min(n - 1, bestI + 1));
+                    bestProj = closestOnSegment(base.x, base.z, pa.getX() + 0.5, pa.getZ() + 0.5, pb.getX() + 0.5, pb.getZ() + 0.5);
+                    bestD = Math.hypot(base.x - bestProj[0], base.z - bestProj[1]);
+                }
+            }
             dPathIndex = bestI;
             crossTrack = bestD;
             BlockPos last = dPath.get(n - 1);
@@ -4838,35 +5105,50 @@ public class RadiantAlertClient implements ClientModInitializer {
                 }
                 havePath = false;
             } else {
-                double rem = crossTrack > 3 ? 4.0 : 8.0;
+                double rem = crossTrack > 2.5 ? 3.0 : 5.0;
                 double cx = bestProj[0];
                 double cz = bestProj[1];
                 tx = cx;
                 tz = cz;
+                double travelled = 0;
                 int i = bestI;
                 while (i + 1 < n) {
                     BlockPos nb = dPath.get(i + 1);
                     double vx = nb.getX() + 0.5;
                     double vz = nb.getZ() + 0.5;
                     double seg = Math.hypot(vx - cx, vz - cz);
+                    boolean corner = false;
+                    if (i + 2 < n) {                                   // does the route turn sharply at the end of this stretch?
+                        BlockPos nn = dPath.get(i + 2);
+                        double a1 = Math.atan2(vz - cz, vx - cx);
+                        double a2 = Math.atan2(nn.getZ() + 0.5 - vz, nn.getX() + 0.5 - vx);
+                        corner = Math.abs(MathHelper.wrapDegrees((float) Math.toDegrees(a2 - a1))) > 35.0;
+                    }
+                    if (corner && travelled + seg < 10) cornerSoon = true;
                     if (seg >= rem && seg > 1e-6) {
-                        tx = cx + (vx - cx) * rem / seg;
-                        tz = cz + (vz - cz) * rem / seg;
+                        if (corner && seg - rem < 1.5) { tx = vx; tz = vz; }          // the corner is right there: aim at it
+                        else { tx = cx + (vx - cx) * rem / seg; tz = cz + (vz - cz) * rem / seg; }
                         break;
                     }
                     rem -= seg;
+                    travelled += seg;
                     cx = vx;
                     cz = vz;
                     tx = vx;
                     tz = vz;
+                    if (corner) break;                                   // never aim past a corner
                     i++;
                 }
                 BlockPos nextWp = dPath.get(Math.min(n - 1, bestI + 1));
                 nextHd = Math.hypot(nextWp.getX() + 0.5 - base.x, nextWp.getZ() + 0.5 - base.z);
                 nextDy = nextWp.getY() - base.y;
                 ty = nextWp.getY();
-                if (crossTrack > 6) dNeedReplan = true;                // pushed well off the route: plan the same route again from here
+                if (crossTrack > 5) dNeedReplan = true;                // pushed well off the route: plan the same route again from here
             }
+        }
+        if (!havePath && !direct) {                                    // no route (yet): do not ride blind
+            releaseKeys(client);
+            return result;
         }
         double dx = tx - base.x;
         double dz = tz - base.z;
@@ -4909,9 +5191,9 @@ public class RadiantAlertClient implements ClientModInitializer {
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
-        if (Math.abs(err) < 55) dAlignTicks = 0;
+        if (Math.abs(err) < 45) dAlignTicks = 0;
         else dAlignTicks++;
-        boolean forward = Math.abs(err) < 55 || dAlignTicks > 25;
+        boolean forward = Math.abs(err) < 45 || dAlignTicks > 25;
 
         Entity mover = mount != null ? mount : player;
         Vec3d vel = mover.getVelocity();
@@ -4938,9 +5220,9 @@ public class RadiantAlertClient implements ClientModInitializer {
             return result;
         }
 
-        // sprint while there is stamina (start above 50 %, stop below 10 %); without stamina information 4 s on, 4 s off
+        // sprint while there is stamina (start above 50 %, stop below 10 %), not near corners; without stamina information 4 s on, 4 s off
         boolean sprint = false;
-        if (mount != null && forward && Math.abs(err) < 12 && crossTrack < 3 && !mover.horizontalCollision && toGoal > 15) {
+        if (mount != null && forward && !cornerSoon && Math.abs(err) < 12 && crossTrack < 2.5 && !mover.horizontalCollision && toGoal > 15) {
             double st = mountStamina;
             if (st >= 0 && System.currentTimeMillis() - mountStaminaAt < 15000) {
                 dSprinting = dSprinting ? st > 0.10 : st > 0.50;

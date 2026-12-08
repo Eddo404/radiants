@@ -470,7 +470,16 @@ public class RadiantAlertClient implements ClientModInitializer {
     private boolean autoRejoinEnabled = false;
     private volatile boolean areaZeroMode = false;
     private final Set<UUID> paradoxSeen = new HashSet<>();   // wild Paradox Pokémon already dealt with
-    private long lastSpoonAt = 0;   // auto-catch only; after a catch (or any end) stay where you are - no home teleport
+    private long lastSpoonAt = 0;
+    private boolean lastSpoonOk = false, fleeing = false;
+    private final Map<UUID, PokemonEntity> dangerMons = new HashMap<>();   // wild Alphas / Paradox Pokémon that are not catch targets: they kill the rider
+    private final Set<UUID> dangerSeen = new HashSet<>();
+    private final Set<UUID> spoonHandled = new HashSet<>();
+    private int dFleeIdx = 0;
+    private double dSideBias = 0, dWinYaw = 0;
+    private float dLastYaw = 0;
+    private Vec3d dWinPos = null, dLongPos = null;
+    private long dWinStart = 0, dLongStart = 0;   // auto-catch only; after a catch (or any end) stay where you are - no home teleport
     private boolean wasInGame = false;
     private int rejoinAttempts = 0;
     private long nextRejoinAt = 0, rejoinHomeAtMs = 0;
@@ -718,6 +727,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                     abortCurrent(client, "You died - respawning.");
                     noHomeOnStop = false;
                     if (areaZeroMode) {                          // start the hunt again from scratch after the warp
+                        homeCooldownUntil = System.currentTimeMillis() + 40000;   // nothing starts (no Ursaluna thrown out) before the warp
+                        dowseRideRetryAt = 0;
                         dowseStarted = false;
                         dNextPath = null;
                         dNextGoal = null;
@@ -787,8 +798,14 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
 
             // a wild Paradox Pokémon: right-click with the Alakazam spoon if one is in a hand (once per Pokémon)
+            boolean catchTarget = pokemon.getShiny() || hasAspect(pokemon, "radiant");
+            if ((areaZeroMode || autoCatchEnabled) && !catchTarget && isAlphaOrParadox(e) && dangerSeen.add(e.getUuid())) {
+                dangerMons.put(e.getUuid(), e);                              // a danger to the rider: it is kept away from
+                autoLog("DANGER a wild " + pokemon.getSpecies().getName() + " (" + (PARADOX_SPECIES.contains(normalizedName(pokemon)) ? "Paradox" : "Alpha")
+                    + ") spawned at " + String.format("%.0f, %.0f", e.getX(), e.getZ()));
+            }
             if ((areaZeroMode || autoCatchEnabled) && PARADOX_SPECIES.contains(normalizedName(pokemon)) && paradoxSeen.add(e.getUuid())) {
-                useAlakazamSpoon(client, "a wild " + pokemon.getSpecies().getName() + " spawned");
+                if (useAlakazamSpoon(client, "a wild " + pokemon.getSpecies().getName() + " spawned")) spoonHandled.add(e.getUuid());
             }
             // Species is known immediately; aspects/shiny may take a few ticks to sync.
             // Keep waiting until the radiant tag shows up or time runs out, so a
@@ -4239,35 +4256,70 @@ public class RadiantAlertClient implements ClientModInitializer {
             return k;
         }
 
+        private final Map<Long, Boolean> wideCache = new HashMap<>();
+
         /** Can the mount be here (feet in this square)? */
         private boolean nodeOk(int x, int y, int z) {
             long key = BlockPos.asLong(x, y, z);
             Boolean cached = nodeCache.get(key);
             if (cached != null) return cached;
-            boolean ok = !blocked.contains(key) && kind(x, y - 1, z) == 1;
-            for (int dx = -margin; dx <= margin && ok; dx++) {
-                for (int dz = -margin; dz <= margin && ok; dz++) {
+            boolean ok = nodeOkM(x, y, z, margin);
+            nodeCache.put(key, ok);
+            return ok;
+        }
+
+        /** The same with one block more room all round: used for steps up (hills), where a wide mount needs more space. */
+        private boolean nodeOkWide(int x, int y, int z) {
+            long key = BlockPos.asLong(x, y, z);
+            Boolean cached = wideCache.get(key);
+            if (cached != null) return cached;
+            boolean ok = nodeOkM(x, y, z, margin + 1);
+            wideCache.put(key, ok);
+            return ok;
+        }
+
+        /**
+         * A mount's body is a wide box that rests on the highest ground under it: so on a slope it is the uphill side that carries
+         * it. A square is usable at this height if the ground carries the box at its edge or middle, and everything the box fills
+         * (m blocks each side, the full height) is free.
+         */
+        private boolean nodeOkM(int x, int y, int z, int m) {
+            boolean ok = !blocked.contains(BlockPos.asLong(x, y, z));
+            if (ok) {                                                   // carried by ground somewhere under the box, not hanging over a hole
+                boolean supported = false;
+                for (int dx = -m; dx <= m && !supported; dx++) {
+                    for (int dz = -m; dz <= m && !supported; dz++) {
+                        if (kind(x + dx, y - 1, z + dz) == 1) supported = true;
+                    }
+                }
+                boolean under = false;
+                for (int dy = 1; dy <= 3 && !under; dy++) {
+                    if (kind(x, y - dy, z) == 1) under = true;
+                }
+                ok = supported && under;
+            }
+            for (int dx = -m; dx <= m && ok; dx++) {
+                for (int dz = -m; dz <= m && ok; dz++) {
                     for (int dy = 0; dy < height && ok; dy++) {
                         if (kind(x + dx, y + dy, z + dz) != 0) ok = false;
                     }
                 }
             }
-            int wr = margin + 1;                                       // no water close by (keeps off shores), nothing harmful underneath
+            int wr = m + 1;                                            // no water close by (keeps off shores), nothing harmful underneath
             for (int dx = -wr; dx <= wr && ok; dx++) {
                 for (int dz = -wr; dz <= wr && ok; dz++) {
                     if (kind(x + dx, y - 1, z + dz) == 2 || kind(x + dx, y, z + dz) == 2) ok = false;
                 }
             }
-            int[][] sides = {{margin + 1, 0}, {-(margin + 1), 0}, {0, margin + 1}, {0, -(margin + 1)}};
+            int[][] sides = {{m + 1, 0}, {-(m + 1), 0}, {0, m + 1}, {0, -(m + 1)}};
             for (int[] d : sides) {                                    // ground close below on all four sides: not at the edge of a drop
                 if (!ok) break;
                 boolean floor = false;
-                for (int dy = 1; dy <= 3 && !floor; dy++) {
-                    if (kind(x + d[0], y - dy, z + d[1]) == 1) floor = true;
+                for (int dy = 0; dy <= 3 && !floor; dy++) {
+                    if (kind(x + d[0], y - 1 - dy, z + d[1]) == 1) floor = true;
                 }
                 if (!floor) ok = false;
             }
-            nodeCache.put(key, ok);
             return ok;
         }
 
@@ -4362,9 +4414,9 @@ public class RadiantAlertClient implements ClientModInitializer {
                     double extra = 0;
                     if (nodeOk(nx, cur.y, nz)) {
                         ny = cur.y;
-                    } else if (kind(cur.x, cur.y + height, cur.z) == 0 && nodeOk(nx, cur.y + 1, nz)) {
-                        ny = cur.y + 1;                                   // a step up: avoided where possible
-                        extra = 6;
+                    } else if (kind(cur.x, cur.y + height, cur.z) == 0 && nodeOk(nx, cur.y + 1, nz) && nodeOkWide(nx, cur.y + 1, nz)) {
+                        ny = cur.y + 1;                                   // a step up (a hill): needs more room, and costs more
+                        extra = 3;
                     } else {
                         ny = Integer.MIN_VALUE;
                         for (int drop = 1; drop <= 3; drop++) {
@@ -4460,7 +4512,12 @@ public class RadiantAlertClient implements ClientModInitializer {
                 if (solidCell(client.world, lxI, y0, lzI) || solidCell(client.world, lxI, y0 + 1, lzI)) leftScore += w;
             }
         }
-        return (float) MathHelper.clamp(14.0 * (leftScore - rightScore), -20.0, 20.0);
+        double diff = leftScore - rightScore;
+        if (leftScore > 0.7 && rightScore > 0.7 && Math.abs(diff) < 0.9) diff = 0;      // squeezed evenly from both sides: stay in the middle, ignore both
+        if (Math.abs(diff) < 0.35) diff = 0;
+        double target = MathHelper.clamp(14.0 * diff, -20.0, 20.0);
+        dSideBias = dSideBias * 0.85 + target * 0.15;                                  // smoothed, so it never flicks left and right
+        return (float) dSideBias;
     }
 
     // ============================== Paradox Pokémon: the Alakazam spoon ==============================
@@ -4472,24 +4529,69 @@ public class RadiantAlertClient implements ClientModInitializer {
         return (id.contains("alakazam") && id.contains("spoon")) || (name.contains("alakazam") && name.contains("spoon"));
     }
 
-    /** A Paradox Pokémon spawned: right-click with the Alakazam spoon if one is in your hand or off-hand. */
-    private void useAlakazamSpoon(MinecraftClient client, String why) {
+    /**
+     * A Paradox Pokémon spawned: right-click with the Alakazam spoon. If it is not in a hand but in the inventory it is moved
+     * into the off-hand first. Returns true if the spoon was used (false: there is none, so the Paradox Pokémon has to be avoided).
+     */
+    private boolean useAlakazamSpoon(MinecraftClient client, String why) {
         ClientPlayerEntity player = client.player;
-        if (player == null || client.interactionManager == null) return;
+        if (player == null || client.interactionManager == null) return false;
         long now = System.currentTimeMillis();
-        if (now - lastSpoonAt < 3000) return;
+        if (now - lastSpoonAt < 3000) return lastSpoonOk;
         Hand hand = null;
         if (isAlakazamSpoon(player.getMainHandStack())) hand = Hand.MAIN_HAND;
         else if (isAlakazamSpoon(player.getOffHandStack())) hand = Hand.OFF_HAND;
         if (hand == null) {
-            autoLog("PARADOX " + why + " - no Alakazam spoon in either hand");
-            return;
+            int slot = -1;
+            for (int i = 0; i < 36; i++) {
+                if (isAlakazamSpoon(player.getInventory().getStack(i))) { slot = i; break; }
+            }
+            if (slot >= 0) {                                              // swap it into the off-hand (button 40 = off-hand)
+                int handlerSlot = slot < 9 ? 36 + slot : slot;
+                client.interactionManager.clickSlot(player.playerScreenHandler.syncId, handlerSlot, 40, SlotActionType.SWAP, player);
+                autoLog("PARADOX moved the Alakazam spoon from inventory slot " + slot + " into the off-hand");
+                hand = Hand.OFF_HAND;
+            }
         }
         lastSpoonAt = now;
+        if (hand == null) {
+            lastSpoonOk = false;
+            autoLog("PARADOX " + why + " - no Alakazam spoon in a hand or the inventory: keeping away from it");
+            return false;
+        }
+        lastSpoonOk = true;
         client.interactionManager.interactItem(player, hand);
         player.swingHand(hand);
         autoLog("PARADOX " + why + " - right-clicked with the Alakazam spoon (" + hand + ")");
         say(client, "A Paradox Pokémon spawned - used the Alakazam spoon.");
+        return true;
+    }
+
+    private static boolean hasAspect(Pokemon p, String word) {
+        for (String a : p.getAspects()) {
+            if (a.toLowerCase(Locale.ROOT).contains(word)) return true;
+        }
+        return false;
+    }
+
+    /** The closest Alpha / Paradox Pokémon that is close enough to be a danger (it keeps being one until it is well away). */
+    private PokemonEntity nearestThreat(MinecraftClient client, Vec3d base) {
+        if (!areaZeroMode) return null;
+        PokemonEntity best = null;
+        double bestD = Double.MAX_VALUE;
+        Iterator<Map.Entry<UUID, PokemonEntity>> it = dangerMons.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, PokemonEntity> entry = it.next();
+            PokemonEntity e = entry.getValue();
+            if (e.isRemoved() || !e.isAlive()) { it.remove(); continue; }
+            boolean paradox = PARADOX_SPECIES.contains(normalizedName(e.getPokemon()));
+            if (paradox && spoonHandled.contains(entry.getKey())) continue;     // the spoon deals with that one
+            double d = Math.hypot(e.getX() - base.x, e.getZ() - base.z);
+            if (d < (fleeing ? 95 : 70) && d < bestD) { bestD = d; best = e; }
+        }
+        if (best != null != fleeing) autoLog(best != null ? "DANGER an Alpha / Paradox Pokémon is close - getting away from it" : "DANGER it is far enough away now");
+        fleeing = best != null;
+        return best;
     }
 
     // ============================== Area Zero: ride Ursaluna and hunt dowsing spots ==============================
@@ -4708,6 +4810,22 @@ public class RadiantAlertClient implements ClientModInitializer {
         return out;
     }
 
+    /** Trapped (spinning round, boxed in, stuck): warp to the centre; the ride starts again from scratch once there. */
+    private void dowseTrapWarp(MinecraftClient client, String why) {
+        autoLog("DOWSE trapped: " + why + " - warping to /" + warpCommand());
+        say(client, "Trapped (" + why + ") - warping back to /" + warpCommand() + ".");
+        dowseRideRetryAt = 0;
+        dowseGoal = null;
+        dPath = List.of();
+        dNextPath = null;
+        dNextGoal = null;
+        dWinPos = null;
+        dLongPos = null;
+        dRouteLocked = false;
+        stopDowse(client, "");
+        sendWarpCenter(client);
+    }
+
     private void dowseTick(MinecraftClient client, ClientPlayerEntity player) {
         if (!areaZeroMode || !autoCatchEnabled) { stopDowse(client, "Area Zero mode is off."); return; }
         if (!inAreaZero(client)) {
@@ -4733,6 +4851,41 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog(String.format("DOWSE new exploring centre %.0f, %.0f", base.x, base.z));
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
+
+        // trapped in a small space (spinning round and round, or getting nowhere for a long time): just warp back to the centre
+        float yawNow = player.getYaw();
+        dWinYaw += Math.abs(MathHelper.wrapDegrees(yawNow - dLastYaw));
+        dLastYaw = yawNow;
+        if (dWinPos == null) {
+            dWinPos = base;
+            dWinStart = now;
+            dWinYaw = 0;
+        }
+        if (now - dWinStart >= 8000) {
+            double moved = Math.hypot(base.x - dWinPos.x, base.z - dWinPos.z);
+            boolean spinning = dWinYaw > 900 && moved < 14;
+            dWinPos = base;
+            dWinStart = now;
+            dWinYaw = 0;
+            if (spinning) {
+                dowseTrapWarp(client, "spinning round in a small space");
+                return;
+            }
+        }
+        if (dLongPos == null) {
+            dLongPos = base;
+            dLongStart = now;
+        }
+        if (now - dLongStart >= 30000) {
+            double moved = Math.hypot(base.x - dLongPos.x, base.z - dLongPos.z);
+            boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode);
+            dLongPos = base;
+            dLongStart = now;
+            if (moved < 20 && !waiting) {
+                dowseTrapWarp(client, "getting nowhere in a small space");
+                return;
+            }
+        }
 
         // the Zygarde Cube only has to be in the inventory
         if (dTicks == 15 && !dowseCubeWarned && !hasZygardeCube(player)) {
@@ -4781,8 +4934,10 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         // what to head for: the closest exact spawn spot, else circling where the bar pointed to, else where the bar says it is,
         // else the bar's levels, else exploring. Whatever it was running to before is dropped at once.
+        PokemonEntity threat = nearestThreat(client, base);        // an Alpha / a Paradox with no spoon for it: getting away comes first
         String mode;
-        if (scanExact != null) mode = "spot";
+        if (threat != null) mode = "flee";
+        else if (scanExact != null) mode = "spot";
         else if (barOn && now < dSearchUntil && dSearchCenter != null) mode = "search";
         else if (barOn && est != null) mode = "bar";
         else if (barOn) mode = "probe";
@@ -4815,7 +4970,46 @@ public class RadiantAlertClient implements ClientModInitializer {
         boolean noRoute = false;
         double goalRadius = 6;
         dPlanTight = false;
-        if ("spot".equals(mode)) {
+        if ("flee".equals(mode)) {
+            // an Alpha (or a Paradox with no spoon to deal with it) is close and would kill the rider: ride well away from it
+            arrive = 3;
+            goalRadius = 12;
+            lock = true;
+            double away = Math.atan2(base.z - threat.getZ(), base.x - threat.getX());
+            if (dowseGoal != null) {                                  // a route that leads toward it: choose another
+                double toGoalAng = Math.atan2(dowseGoal.z - base.z, dowseGoal.x - base.x);
+                double toThreatAng = Math.atan2(threat.getZ() - base.z, threat.getX() - base.x);
+                if (Math.abs(MathHelper.wrapDegrees((float) Math.toDegrees(toGoalAng - toThreatAng))) < 70) dowseGoal = null;
+            }
+            if (dowseGoal == null) {
+                double[] offs = {0, 0.5, -0.5, 1.0, -1.0};
+                double[] dists = {110, 80};
+                boolean found = false;
+                for (int tries = 0; tries < 3 && !found; tries++) {
+                    if (dFleeIdx >= offs.length * dists.length) dFleeIdx = 0;
+                    double off = offs[dFleeIdx % offs.length];
+                    double dist = dists[(dFleeIdx / offs.length) % dists.length];
+                    dFleeIdx++;
+                    Vec3d cand = new Vec3d(base.x + Math.cos(away + off) * dist, base.y, base.z + Math.sin(away + off) * dist);
+                    int st = dowsePlan(client, player, cand, base, mount, 12, true);
+                    if (st == 0 && !dPlanPartial) {
+                        dowseGoal = cand;
+                        dRouteLocked = true;
+                        found = true;
+                        autoLog(String.format("DANGER riding away to %.0f, %.0f (%d points on the route)", cand.x, cand.z, dPath.size()));
+                    } else {
+                        dPath = List.of();
+                    }
+                }
+            }
+            if (dowseGoal != null) {
+                goal = dowseGoal;
+            } else {                                                  // no route yet: straight away from it rather than standing still
+                goal = new Vec3d(base.x + Math.cos(away) * 40, base.y, base.z + Math.sin(away) * 40);
+                direct = 1000;
+                lock = false;
+            }
+        } else if ("spot".equals(mode)) {
             // a full route to the spot (less room asked for near it), followed all the way
             arrive = 1.8;
             goalRadius = 3;
@@ -4953,8 +5147,8 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (waited > 25000) {
                 dNoRouteSince = 0;
                 dRelaxLevel = 0;
-                say(client, "No route anywhere from here - warping back to /" + warpCommand() + ".");
-                sendWarpCenter(client);
+                dowseTrapWarp(client, "no route anywhere from here");
+                return;
             }
             releaseKeys(client);
             return;
@@ -5012,6 +5206,9 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dowseGoal = null;
                     dRouteLocked = false;
                     dCands.clear();
+                } else if ("flee".equals(mode)) {
+                    dowseGoal = null;                                        // far enough from where it was: pick again if it is still close
+                    dRouteLocked = false;
                 } else if ("return".equals(mode)) {
                     dReturnUntil = 0;
                     dowseGoal = null;
@@ -5058,8 +5255,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 autoLog("DOWSE stuck for good (" + dowseStuckResets + ")");
                 if (dowseStuckResets >= 3) {
                     dowseStuckResets = 0;
-                    say(client, "Stuck again - warping back to /" + warpCommand() + ".");
-                    sendWarpCenter(client);
+                    dowseTrapWarp(client, "stuck again and again");
+                    return;
                 }
             }
             default -> { }

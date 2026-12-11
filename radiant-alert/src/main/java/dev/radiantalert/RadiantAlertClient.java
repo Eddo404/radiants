@@ -475,7 +475,9 @@ public class RadiantAlertClient implements ClientModInitializer {
     private final Map<UUID, PokemonEntity> dangerMons = new HashMap<>();   // wild Alphas / Paradox Pokémon that are not catch targets: they kill the rider
     private final Set<UUID> dangerSeen = new HashSet<>();
     private final Set<UUID> spoonHandled = new HashSet<>();
-    private int dFleeIdx = 0;
+    private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0;
+    private boolean dAcceptPartial = true, dBigSearch = false, dFwdPressed = false, rideRecallFirst = false, rideRetriedSend = false;
+    private double[] dFleeZone = null;                     // {x, z, radius, cost}: keeps routes away from the Alpha / Paradox being fled
     private double dSideBias = 0, dWinYaw = 0;
     private float dLastYaw = 0;
     private Vec3d dWinPos = null, dLongPos = null;
@@ -3897,10 +3899,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (d < bestD) { bestD = d; best = e; }
             if (scanExact != null && Math.hypot(e[0] - scanExact.x, e[2] - scanExact.z) < 1.0) cur = e;
         }
-        double[] chosen = best;
-        if (cur != null && best != null && best != cur) {
-            if (bestD > Math.hypot(pp.x - cur[0], pp.z - cur[2]) - 6) chosen = cur;      // not clearly closer: stay with the one we have
-        }
+        double[] chosen = cur != null ? cur : best;                   // the spot we are going for stays the one, even if another is closer
         Vec3d old = scanExact;
         scanExact = chosen == null ? null : new Vec3d(chosen[0], chosen[1], chosen[2]);
         if (chosen != null) scanExactSeenAt = (long) chosen[3];
@@ -3912,10 +3911,14 @@ public class RadiantAlertClient implements ClientModInitializer {
     /** Several dowsing bars can exist at once (one per spot within range): only the closest one - the highest level - is used. */
     private void scanSelectActive() {
         ScanBar best = null;
-        for (ScanBar b : scanBars.values()) {
-            if (!b.dowsing) continue;
-            if (best == null || b.progress > best.progress + 1e-9
-                    || (Math.abs(b.progress - best.progress) < 1e-9 && b.addedAt < best.addedAt)) best = b;
+        if (scanActiveBar != null && scanActiveBar.dowsing && scanBars.containsValue(scanActiveBar)) {
+            best = scanActiveBar;                                     // already working on one: stay with it, even if another gets closer
+        } else {
+            for (ScanBar b : scanBars.values()) {
+                if (!b.dowsing) continue;
+                if (best == null || b.progress > best.progress + 1e-9
+                        || (Math.abs(b.progress - best.progress) < 1e-9 && b.addedAt < best.addedAt)) best = b;
+            }
         }
         scanActiveBar = best;
         if (best == null) {
@@ -4342,7 +4345,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             double cost = solid * 0.9 + nearSolid * 1.6;
             for (double[] zone : avoid) {
-                if (Math.hypot(x + 0.5 - zone[0], z + 0.5 - zone[1]) < zone[2]) cost += zone[3];
+                if (Math.hypot(x + 0.5 - zone[0], z + 0.5 - zone[1]) < zone[2] * 2.2) cost += zone[3] * 1.5;   // (a wider berth for Alphas and the like)
             }
             softCache.put(key, cost);
             return cost;
@@ -4587,7 +4590,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             boolean paradox = PARADOX_SPECIES.contains(normalizedName(e.getPokemon()));
             if (paradox && spoonHandled.contains(entry.getKey())) continue;     // the spoon deals with that one
             double d = Math.hypot(e.getX() - base.x, e.getZ() - base.z);
-            if (d < (fleeing ? 95 : 70) && d < bestD) { bestD = d; best = e; }
+            if (d < (fleeing ? 125 : 90) && d < bestD) { bestD = d; best = e; }
         }
         if (best != null != fleeing) autoLog(best != null ? "DANGER an Alpha / Paradox Pokémon is close - getting away from it" : "DANGER it is far enough away now");
         fleeing = best != null;
@@ -4703,8 +4706,12 @@ public class RadiantAlertClient implements ClientModInitializer {
         hEntity = findOwnHoopa(client);
         resetRoute(client);
         task = Task.HOOPA;
+        // the send-out message is a toggle: if the party says it is already out but it is not near us, recall it first, then throw it out here
+        boolean stateOut = pokemonState(party.get(slot)).toLowerCase(Locale.ROOT).contains("sent");
+        rideRecallFirst = hEntity == null && stateOut;
+        rideRetriedSend = false;
         hStage = hEntity != null ? HStage.APPROACH : HStage.SELECT;
-        autoLog("RIDE start Ursaluna slot=" + (slot + 1) + " alreadyOut=" + (hEntity != null));
+        autoLog("RIDE start Ursaluna slot=" + (slot + 1) + " alreadyOut=" + (hEntity != null) + " partyStateOut=" + stateOut);
         say(client, hEntity != null ? "Getting on your Ursaluna." : "Sending out your Ursaluna (party slot " + (slot + 1) + ") to ride it.");
         return true;
     }
@@ -4863,7 +4870,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         if (now - dWinStart >= 8000) {
             double moved = Math.hypot(base.x - dWinPos.x, base.z - dWinPos.z);
-            boolean spinning = dWinYaw > 900 && moved < 14;
+            boolean spinning = dWinYaw > 1200 && moved < 10;
             dWinPos = base;
             dWinStart = now;
             dWinYaw = 0;
@@ -4876,7 +4883,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             dLongPos = base;
             dLongStart = now;
         }
-        if (now - dLongStart >= 30000) {
+        if (now - dLongStart >= 40000) {
             double moved = Math.hypot(base.x - dLongPos.x, base.z - dLongPos.z);
             boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode);
             dLongPos = base;
@@ -4893,12 +4900,15 @@ public class RadiantAlertClient implements ClientModInitializer {
             say(client, "No Zygarde Cube in your inventory - the dowsing bar may not show up without it.");
         }
 
-        // Ursaluna: get on (again) when not riding
-        if (!dowseRideDisabled && mount == null && dTicks > 10 && now >= dowseRideRetryAt) {
-            dowseRideRetryAt = now + 30000;
+        // Ursaluna: the hunt is never done on foot - throw it out nearby and get on, again and again until riding
+        if (!dowseRideDisabled && mount == null) {
             releaseKeys(client);
-            if (startRide(client, false)) return;                    // runs as its own task; the hunt restarts when it is done
-            if (dowseRideDisabled) say(client, "No Ursaluna in your party - going on foot.");
+            if (now >= dowseRideRetryAt) {
+                dowseRideRetryAt = now + 4000;
+                if (startRide(client, false)) return;                // runs as its own task; the hunt restarts when it is done
+                if (dowseRideDisabled) say(client, "No Ursaluna in your party - going on foot.");
+            }
+            if (!dowseRideDisabled) return;
         }
 
         // a spot was just collected
@@ -4958,11 +4968,15 @@ public class RadiantAlertClient implements ClientModInitializer {
             dNextGoal = null;
             dNextCands.clear();
             dNextTries = 0;
+            dSpotRadius = 3;
             dLegFailRounds = 0;
             dowseTrackStart = now;
             dowseSpotWaitSince = 0;
         }
 
+        dAcceptPartial = true;
+        dBigSearch = false;
+        if (!"flee".equals(mode)) dFleeZone = null;
         Vec3d goal;
         double arrive;
         double direct = 0;
@@ -4975,6 +4989,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             arrive = 3;
             goalRadius = 12;
             lock = true;
+            dFleeZone = new double[]{threat.getX(), threat.getZ(), 55, 8};         // routes keep a wide berth of it
             double away = Math.atan2(base.z - threat.getZ(), base.x - threat.getX());
             if (dowseGoal != null) {                                  // a route that leads toward it: choose another
                 double toGoalAng = Math.atan2(dowseGoal.z - base.z, dowseGoal.x - base.x);
@@ -5012,10 +5027,13 @@ public class RadiantAlertClient implements ClientModInitializer {
         } else if ("spot".equals(mode)) {
             // a full route to the spot (less room asked for near it), followed all the way
             arrive = 1.8;
-            goalRadius = 3;
+            goalRadius = dSpotRadius;
+            dAcceptPartial = false;                              // only a complete route: one that merely gets close can end in a dead end
+            dBigSearch = true;                                   // and a big search, to find the way round whatever is in the way
             dPlanTight = true;
             dSearchUntil = 0;
             if (dowseGoal == null || dowseGoal.distanceTo(scanExact) > 3) {      // only when another spot became the closest
+                dSpotRadius = 3;
                 dowseGoal = scanExact;
                 dPlanGoal = null;
                 dPath = List.of();
@@ -5238,7 +5256,10 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             case 2 -> {                                                      // no route found at all (it keeps heading for the goal meanwhile)
                 autoLog("DOWSE no route to the " + mode + " goal");
-                if ("spot".equals(mode)) dDirectUntil = now + 8000;
+                if ("spot".equals(mode)) {                            // no complete route that close: allow ending a little further away, as a last resort straight at it
+                    if (dSpotRadius >= 12) dDirectUntil = now + 8000;
+                    else dSpotRadius += 3;
+                }
                 if (!"spot".equals(mode) && !"bar".equals(mode) && !"search".equals(mode)) {
                     if ("wander".equals(mode) && dowseGoal != null) dowseBadCells.add(cellKey(dowseGoal.x, dowseGoal.z));
                     dowseGoal = null;
@@ -5277,6 +5298,16 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (dPlanTight) margin = Math.min(margin, 1);
         }
         long nowMs2 = System.currentTimeMillis();
+        if (dFleeZone != null) {                       // an emergency: a fresh planner that keeps well away from what is being fled
+            List<double[]> zones = new ArrayList<>(dangerZones(client));
+            zones.add(dFleeZone);
+            dNav = new RideNav(client.world, margin, height, zones, new HashSet<>(dBlocked));
+            dNavAt = nowMs2;
+            dNavMargin = margin;
+            dNavHeight = height;
+            dNavBlocked = -1;
+            return dNav;
+        }
         if (dNav == null || nowMs2 - dNavAt > 8000 || margin != dNavMargin || height != dNavHeight || dBlocked.size() != dNavBlocked) {
             dNav = new RideNav(client.world, margin, height, dangerZones(client), new HashSet<>(dBlocked));
             dNavAt = nowMs2;
@@ -5330,13 +5361,14 @@ public class RadiantAlertClient implements ClientModInitializer {
         RideNav nav = rideNav(client, player, mount);
         int margin = dNavMargin;
         int height = dNavHeight;
-        int maxNodes = relax ? 22000 : 12000;
+        int maxNodes = dBigSearch ? 70000 : relax ? 22000 : 12000;      // a spot behind something needs a big search to find the way round
         RideNav.Result r = nav.search(base, goal, goalRadius, maxNodes);
         for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= 0; m2--) {
             RideNav tighter = new RideNav(client.world, m2, height, dangerZones(client), new HashSet<>(dBlocked));
             r = tighter.search(base, goal, goalRadius, maxNodes);
             autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: status " + r.status());
         }
+        if (r.status() == 1 && !dAcceptPartial) r = new RideNav.Result(2, List.of());   // a route that only gets close would end in a dead end
         dPlanPartial = r.status() == 1;
         if (dPlanCount++ % 10 == 0 || r.status() == 2) {
             autoLog("DOWSE plan status " + r.status() + " points=" + r.nodes().size() + " margin=" + margin + " height=" + height
@@ -5382,6 +5414,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         // backing out of a jam (only after a bump or being stuck)
         if (dBackTicks > 0) {
             dBackTicks--;
+            dFwdPressed = false;
             client.options.forwardKey.setPressed(false);
             client.options.backKey.setPressed(true);
             client.options.leftKey.setPressed(false);
@@ -5506,19 +5539,24 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
         if (!havePath && !direct) {                                    // no route (yet): do not ride blind
+            dFwdPressed = false;
             releaseKeys(client);
             return result;
         }
         double dx = tx - base.x;
         double dz = tz - base.z;
 
-        // hardly moved in 1.5 seconds: avoid the square ahead, plan the same route again; every second time back up a little
-        if (++dStuckTicks >= 30) {
+        // pressing forward for most of 2.5 seconds and hardly moved: avoid the square ahead, plan the same route again; every second
+        // time back up a little. (Standing still while planning, or turning, is not being stuck.)
+        if (dFwdPressed) dFwdTicks++;
+        if (++dStuckTicks >= 50) {
             double moved = Math.hypot(base.x - dStuckX, base.z - dStuckZ);
+            boolean tried = dFwdTicks >= 40;
             dStuckTicks = 0;
+            dFwdTicks = 0;
             dStuckX = base.x;
             dStuckZ = base.z;
-            if (moved < 1.5) {
+            if (moved < 1.5 && tried) {
                 dStuckStrikes++;
                 autoLog(String.format("DOWSE stuck %d at %.1f, %.1f", dStuckStrikes, base.x, base.z));
                 double len = Math.max(0.001, Math.hypot(dx, dz));
@@ -5551,9 +5589,9 @@ public class RadiantAlertClient implements ClientModInitializer {
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
-        if (Math.abs(err) < 45) dAlignTicks = 0;
+        if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
-        boolean forward = Math.abs(err) < 45 || dAlignTicks > 25;
+        boolean forward = Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 25;     // keeps moving through a turn instead of waiting for it
 
         Entity mover = mount != null ? mount : player;
         Vec3d vel = mover.getVelocity();
@@ -5580,15 +5618,16 @@ public class RadiantAlertClient implements ClientModInitializer {
             return result;
         }
 
-        // sprint nearly all the time while there is stamina (start above 35 %, stop below 8 %); only held back just before a sharp corner,
-        // when well off the route or when not pointing the right way; without stamina information 4 s on, 4 s off
+        // sprint all the time there is stamina (also through turns); only held back right before a sharp corner, when well off the
+        // route, or when pointing the wrong way. Fleeing it keeps sprinting until the stamina is almost gone.
         boolean sprint = false;
-        if (mount != null && forward && Math.abs(err) < 25 && crossTrack < 4 && !mover.horizontalCollision && cornerDist > 4.5) {
+        boolean running = fleeing;
+        if (mount != null && forward && Math.abs(err) < (running ? 70 : 55) && crossTrack < 6 && !mover.horizontalCollision && cornerDist > (running ? 2.5 : 3.5)) {
             double st = mountStamina;
             if (st >= 0 && System.currentTimeMillis() - mountStaminaAt < 15000) {
-                dSprinting = dSprinting ? st > 0.08 : st > 0.35;
+                dSprinting = dSprinting ? st > (running ? 0.02 : 0.06) : st > (running ? 0.08 : 0.22);
             } else {
-                dSprinting = (dTicks / 80) % 2 == 0;
+                dSprinting = running || (dTicks / 100) % 5 != 4;           // without stamina information: sprint 4 s in every 5
             }
             sprint = dSprinting;
         } else {
@@ -5598,6 +5637,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         boolean jump = mover.isOnGround()
             && ((nextDy > 0.6 && nextHd < 2.5) || (mover.horizontalCollision && barely && forward && dCollideTicks < 1));
 
+        dFwdPressed = forward;
         client.options.forwardKey.setPressed(forward);
         client.options.backKey.setPressed(false);
         client.options.leftKey.setPressed(false);
@@ -6362,6 +6402,15 @@ public class RadiantAlertClient implements ClientModInitializer {
         hTicks++;
         switch (hStage) {
             case SELECT -> {
+                if (rideMode && rideRecallFirst) {                 // it is out somewhere we cannot see: bring it in first, then out again here
+                    if (hTicks == 1) {
+                        trySendOutPacket(hSlot);
+                        autoLog("RIDE recalling the Ursaluna that is out of sight, then throwing it out here");
+                    }
+                    if (hTicks < 40) return;
+                    rideRecallFirst = false;
+                    hTicks = 0;
+                }
                 // the clean way: send the same packet that pressing R sends for that party slot
                 if (trySendOutPacket(hSlot)) {
                     autoLog("HOOPA sent out via packet, slot " + (hSlot + 1));
@@ -6392,6 +6441,13 @@ public class RadiantAlertClient implements ClientModInitializer {
                     hStage = HStage.APPROACH;
                     hTicks = 0;
                 } else if (hTicks > 100) {
+                    if (rideMode && !rideRetriedSend) {            // it may have gone in instead of out: once more
+                        rideRetriedSend = true;
+                        trySendOutPacket(hSlot);
+                        autoLog("RIDE it did not come out - sending the message once more");
+                        hTicks = 0;
+                        return;
+                    }
                     stopHoopa(client, shoulderLabel + " didn't come out.");
                 }
             }

@@ -95,6 +95,8 @@ import java.util.stream.Stream;
  *                             auto-clean; after a catch you stay in the same spot (no home teleport),
  *                             after a clean-up you warp back with /warp center<N>
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
+ *  /radiantalert ad <text>    runs /ad <text> now and every 5 minutes, and checks that it shows up in the global chat;
+ *                             /radiantalert ad (no text) stops it
  *  /radiantalert scan         Area Zero dowsing: shows the bar as warmer / colder and points at the actual spawn spot (the
  *                             dowsing particle's exact coordinates, sent within about 20 blocks); log in radiantalert-scan.txt
  *  /radiantalert stop         switch everything off and cancel what it is doing
@@ -469,6 +471,13 @@ public class RadiantAlertClient implements ClientModInitializer {
     private long pendingRecallAtMs = 0, pendingHomeAtMs = 0;
     private boolean autoRejoinEnabled = false;
     private volatile boolean areaZeroMode = false;
+    // /radiantalert ad <text>: sends /ad <text> every 5 minutes and checks that it shows up in the chat
+    private volatile boolean adEnabled = false, adWatching = false;
+    private String adText = "", adKey = "";
+    private long adNextAt = 0, adSentAt = 0;
+    private int adCount = 0, adOk = 0, adFail = 0, adNotes = 0;
+    private boolean adRetried = false;
+    private static final long AD_INTERVAL_MS = 5 * 60 * 1000L;
     private final Set<UUID> paradoxSeen = new HashSet<>();   // wild Paradox Pokémon already dealt with
     private long lastSpoonAt = 0;
     private boolean lastSpoonOk = false, fleeing = false;
@@ -586,6 +595,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         : "Auto-rejoin OFF.");
                     return 1;
                 }))
+                .then(ClientCommandManager.literal("ad")
+                    .executes(ctx -> {
+                        adStopOrStatus(MinecraftClient.getInstance());
+                        return 1;
+                    })
+                    .then(ClientCommandManager.argument("text", StringArgumentType.greedyString()).executes(ctx -> {
+                        adStart(MinecraftClient.getInstance(), StringArgumentType.getString(ctx, "text"));
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("scan").executes(ctx -> {
                     toggleScan(MinecraftClient.getInstance());
                     return 1;
@@ -629,6 +647,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 .then(ClientCommandManager.literal("stop").executes(ctx -> {
                     MinecraftClient c = MinecraftClient.getInstance();
                     resetAllFeatures(c, "Stopped.");
+                    adEnabled = false;
+                    adWatching = false;
                     say(c, "All automatic features are OFF.");
                     return 1;
                 }))
@@ -687,6 +707,7 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         if (client.player == null || client.world == null) { pending.clear(); return; }
 
+        adTick(client);
         if (scanning || areaZeroMode) scanTick(client);
 
         if (pendingWormhole != null) {
@@ -1190,6 +1211,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private void onChatMessageInner(String text) {
         if (!text.startsWith("[RadiantAlert]") && !text.startsWith("[rec]")) listenLog("CHAT " + text);
         String lower = text.toLowerCase(Locale.ROOT);
+        adCheckChat(text, lower);
         if ((areaZeroMode || autoCatchEnabled) && !text.startsWith("[RadiantAlert]") && lower.contains("paradox") && lower.contains("spawned")) {
             MinecraftClient spoonClient = MinecraftClient.getInstance();
             spoonClient.execute(() -> useAlakazamSpoon(spoonClient, "the server said a Paradox Pokémon spawned"));
@@ -4235,6 +4257,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         private final Map<Long, Byte> kindCache = new HashMap<>();
         private final Map<Long, Boolean> nodeCache = new HashMap<>();
         private final Map<Long, Double> softCache = new HashMap<>();
+        long budgetMs = 250;                                          // a search never takes longer than this (no long stalls)
         boolean startNotFound = false, startSnappedUp = false;      // the mount is standing somewhere tight / down in a hole
 
         RideNav(ClientWorld world, int margin, int height, List<double[]> avoid, Set<Long> blocked) {
@@ -4407,7 +4430,9 @@ public class RadiantAlertClient implements ClientModInitializer {
             double bestH = Math.hypot(first.x + 0.5 - gx, first.z + 0.5 - gz);
             double startH = bestH;
             int expanded = 0;
+            long t0 = System.currentTimeMillis();
             while (!open.isEmpty() && expanded < maxNodes) {
+                if ((expanded & 127) == 0 && System.currentTimeMillis() - t0 > budgetMs) break;
                 N cur = open.poll();
                 Double known = bestG.get(BlockPos.asLong(cur.x, cur.y, cur.z));
                 if (known != null && cur.g > known + 1e-9) continue;
@@ -4532,6 +4557,117 @@ public class RadiantAlertClient implements ClientModInitializer {
         return (float) dSideBias;
     }
 
+    // ============================== /radiantalert ad ==============================
+
+    private static String adNormalize(String text) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = Character.toLowerCase(text.charAt(i));
+            if (Character.isLetterOrDigit(c)) sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private void adStart(MinecraftClient client, String text) {
+        String t = text.trim();
+        if (t.startsWith("/")) t = t.substring(1).trim();
+        if (t.regionMatches(true, 0, "ad ", 0, 3)) t = t.substring(3).trim();   // typing "ad ..." or "/ad ..." as well is fine
+        if (t.isEmpty()) {
+            say(client, "Usage: /radiantalert ad <the text of the ad>");
+            return;
+        }
+        adText = t;
+        String norm = adNormalize(t);
+        adKey = norm.length() > 26 ? norm.substring(0, 26) : norm;
+        adEnabled = true;
+        adWatching = false;
+        adNextAt = 0;
+        adCount = 0;
+        adOk = 0;
+        adFail = 0;
+        adRetried = false;
+        autoLog("AD started: /ad " + adText);
+        say(client, "Ad on: I'll run /ad " + adText + " now and then every 5 minutes, and check that it shows in the global chat. "
+            + "Stop with /radiantalert ad (no text) or /radiantalert stop.");
+    }
+
+    private void adStopOrStatus(MinecraftClient client) {
+        if (!adEnabled) {
+            say(client, "Usage: /radiantalert ad <the text of the ad> - runs /ad <text> every 5 minutes and checks it shows in the global chat.");
+            return;
+        }
+        adEnabled = false;
+        adWatching = false;
+        autoLog("AD stopped after " + adCount + " sent (" + adOk + " seen in chat, " + adFail + " not seen)");
+        say(client, "Ad off. " + adCount + " sent: " + adOk + " seen in the global chat, " + adFail + " not seen.");
+    }
+
+    /** Every tick: send the ad when it is due, and say so if it did not show up in the chat. */
+    private void adTick(MinecraftClient client) {
+        if (!adEnabled || client.player == null || client.world == null || client.currentScreen instanceof DeathScreen) return;
+        long now = System.currentTimeMillis();
+        if (adWatching && now - adSentAt > 15000) {                 // sent, but nothing in the chat for 15 seconds
+            adWatching = false;
+            adFail++;
+            autoLog("AD #" + adCount + " did NOT show in the chat within 15 s");
+            say(client, "Ad #" + adCount + " did NOT show in the global chat (" + adOk + " seen, " + adFail + " not seen so far)."
+                + (adRetried ? "" : " Trying once more in a minute."));
+            if (!adRetried) {
+                adRetried = true;
+                adNextAt = now + 60000;
+            } else {
+                adRetried = false;
+                adNextAt = adSentAt + AD_INTERVAL_MS;
+            }
+        }
+        if (!adWatching && now >= adNextAt) {
+            adCount++;
+            adNotes = 0;
+            adSentAt = now;
+            adWatching = true;
+            adNextAt = now + AD_INTERVAL_MS;
+            client.player.networkHandler.sendChatCommand("ad " + adText);
+            autoLog("AD #" + adCount + " sent: /ad " + adText);
+            say(client, "Ad #" + adCount + " sent - checking that it shows in the global chat...");
+        }
+    }
+
+    /** Every chat line: is it our ad coming back (it went through), or the server saying why not (a wait, not enough money...)? */
+    private void adCheckChat(String text, String lower) {
+        if (!adEnabled || !adWatching || text.startsWith("[RadiantAlert]")) return;
+        long now = System.currentTimeMillis();
+        if (adKey.length() >= 4 && adNormalize(text).contains(adKey)) {
+            adWatching = false;
+            adOk++;
+            adRetried = false;
+            final double secs = (now - adSentAt) / 1000.0;
+            final int n = adCount;
+            MinecraftClient c = MinecraftClient.getInstance();
+            autoLog(String.format("AD #%d went through: seen in the chat after %.1f s", n, secs));
+            c.execute(() -> say(c, String.format("Ad #%d went through - it showed in the global chat after %.1f s (%d seen, %d not).", n, secs, adOk, adFail)));
+            return;
+        }
+        if (now - adSentAt < 15000 && adNotes < 4 && (lower.contains("advert") || lower.contains("cooldown") || lower.contains("wait")
+                || lower.contains("afford") || lower.contains("not enough") || lower.contains("usage") || lower.contains("/ad")
+                || lower.contains("unknown or incomplete") || lower.contains("permission"))) {
+            adNotes++;
+            autoLog("AD the server said: " + text);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)\\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\\b").matcher(lower);
+            long wait = 0;
+            while (m.find()) {                                         // "you must wait 3m 20s" -> try again after that
+                long v = Long.parseLong(m.group(1));
+                String u = m.group(2);
+                wait += (u.startsWith("h") ? 3600 : u.startsWith("m") ? 60 : 1) * v;
+            }
+            if (wait > 0 && wait < 3600) {
+                adWatching = false;
+                adNextAt = now + wait * 1000 + 3000;
+                adCount--;                                             // that one was not sent
+                autoLog("AD cooldown: next try in " + wait + " s");
+            }
+        }
+    }
+
     // ============================== Paradox Pokémon: the Alakazam spoon ==============================
 
     private static boolean isAlakazamSpoon(ItemStack s) {
@@ -4622,6 +4758,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private Vec3d dowseGoal = null;                      // where it is wandering to
     private long dowseGoalAt = 0, dowseRideRetryAt = 0, dowseTrackStart = 0, dowseLastFound = 0, dowseForceUntil = 0, dowseSpotWaitSince = 0;
     private boolean dowseRideDisabled = false, dowseCubeWarned = false, dowseOutsideWarned = false;
+    private int dowseRideNoSpecies = 0;
     private int dowseCount = 0, dowseStuckResets = 0;
     private int dTicks = 0;
     private String dMode = "";
@@ -4692,16 +4829,21 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog("RIDE could not read the party: " + t);
             return false;
         }
+        if (party.isEmpty()) {                                    // right after a respawn / warp the party can be unread for a moment
+            autoLog("RIDE the party is not readable yet - trying again shortly");
+            return false;
+        }
         int slot = -1;
         for (int i = 0; i < party.size(); i++) {
             Pokemon p = party.get(i);
-            if (p != null && p.getSpecies().getName().equalsIgnoreCase(RIDE_SPECIES)) { slot = i; break; }
+            if (p != null && p.getSpecies().getName().toLowerCase(Locale.ROOT).contains(RIDE_SPECIES)) { slot = i; break; }
         }
         if (slot < 0) {
-            dowseRideDisabled = true;
-            autoLog("RIDE no Ursaluna in the party");
+            autoLog("RIDE no Ursaluna in the party (try " + (dowseRideNoSpecies + 1) + " of 4)");
+            if (++dowseRideNoSpecies >= 4) dowseRideDisabled = true;   // only after several looks, a few seconds apart
             return false;
         }
+        dowseRideNoSpecies = 0;
         shoulderSpecies = RIDE_SPECIES;
         shoulderLabel = "Ursaluna";
         rideMode = true;
@@ -4939,6 +5081,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         autoLog("DOWSE trapped: " + why + " - warping to /" + warpCommand());
         say(client, "Trapped (" + why + ") - warping back to /" + warpCommand() + ".");
         dowseRideRetryAt = 0;
+        dowseRideDisabled = false;
+        dowseRideNoSpecies = 0;
         dowseGoal = null;
         dPath = List.of();
         dNextPath = null;
@@ -4998,9 +5142,9 @@ public class RadiantAlertClient implements ClientModInitializer {
             dWinStart = now;
             dWinYaw = 0;
         }
-        if (now - dWinStart >= 8000) {
+        if (now - dWinStart >= 6000) {
             double moved = Math.hypot(base.x - dWinPos.x, base.z - dWinPos.z);
-            boolean spinning = dWinYaw > 1200 && moved < 10;
+            boolean spinning = dWinYaw > 450 && moved < 6;        // turned more than a turn and a quarter in 6 s without getting anywhere
             dWinPos = base;
             dWinStart = now;
             dWinYaw = 0;
@@ -5387,7 +5531,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             case 2 -> {                                                      // no route found at all (it keeps heading for the goal meanwhile)
                 autoLog("DOWSE no route to the " + mode + " goal");
                 if ("spot".equals(mode)) {                            // no complete route that close: allow ending a little further away, as a last resort straight at it
-                    if (dSpotRadius >= 12) dDirectUntil = now + 8000;
+                    if (dSpotRadius >= 9) dDirectUntil = now + 8000;
                     else dSpotRadius += 3;
                 }
                 if (!"spot".equals(mode) && !"bar".equals(mode) && !"search".equals(mode)) {
@@ -5465,6 +5609,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         Vec3d end = new Vec3d(endBp.getX() + 0.5, endBp.getY(), endBp.getZ() + 0.5);
         if (dNextCands.isEmpty()) dNextCands = wanderCandidates(client, end);
         RideNav nav = rideNav(client, player, mount);
+        nav.budgetMs = 140;
         for (int tries = 0; tries < 2 && !dNextCands.isEmpty(); tries++) {
             Vec3d cand = dNextCands.remove(0);
             dNextTries++;
@@ -5489,6 +5634,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         dPlanGoal = goal;
         dPlanPartial = false;
         RideNav nav = rideNav(client, player, mount);
+        nav.budgetMs = dBigSearch ? 700 : relax ? 350 : 160;
         int margin = dNavMargin;
         int height = dNavHeight;
         int maxNodes = dBigSearch ? 70000 : relax ? 22000 : 12000;      // a spot behind something needs a big search to find the way round
@@ -5496,6 +5642,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         boolean holeSuspect = nav.startNotFound || nav.startSnappedUp;
         for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= 0; m2--) {
             RideNav tighter = new RideNav(client.world, m2, height, dangerZones(client), new HashSet<>(dBlocked));
+            tighter.budgetMs = nav.budgetMs;
             r = tighter.search(base, goal, goalRadius, maxNodes);
             holeSuspect |= tighter.startNotFound || tighter.startSnappedUp;
             autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: status " + r.status());
@@ -5577,6 +5724,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                 int status = dowsePlan(client, player, goal, base, mount, goalRadius, !lockRoute);
                 if (status == 1) return 1;
                 if (status == 2) {
+                    dReplanIn = 40;                                     // do not search again at once: that would just stall
                     if (++dFailedPlans >= 3) {
                         dFailedPlans = 0;
                         result = 2;
@@ -5678,6 +5826,18 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         double dx = tx - base.x;
         double dz = tz - base.z;
+        if (Math.hypot(dx, dz) < 0.6) {                                // the aim point is right on top of the mount: aim at the goal, or keep the heading
+            double gdx = goal.x - base.x;
+            double gdz = goal.z - base.z;
+            if (Math.hypot(gdx, gdz) > 0.6) {
+                dx = gdx;
+                dz = gdz;
+            } else {
+                double hy = Math.toRadians(mount != null ? mount.getYaw() : player.getYaw());
+                dx = -Math.sin(hy);
+                dz = Math.cos(hy);
+            }
+        }
 
         // pressing forward for most of 2.5 seconds and hardly moved: avoid the square ahead, plan the same route again; every second
         // time back up a little. (Standing still while planning, or turning, is not being stuck.)
@@ -5725,7 +5885,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
         if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
-        boolean forward = Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 25;     // keeps moving through a turn instead of waiting for it
+        boolean forward = Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 10;     // keeps moving through a turn; never turns on the spot for long
 
         Entity mover = mount != null ? mount : player;
         Vec3d vel = mover.getVelocity();

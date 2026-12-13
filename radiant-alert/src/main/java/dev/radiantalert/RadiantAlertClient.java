@@ -481,7 +481,12 @@ public class RadiantAlertClient implements ClientModInitializer {
     private double dSideBias = 0, dWinYaw = 0;
     private float dLastYaw = 0;
     private Vec3d dWinPos = null, dLongPos = null;
-    private long dWinStart = 0, dLongStart = 0;   // auto-catch only; after a catch (or any end) stay where you are - no home teleport
+    private long dWinStart = 0, dLongStart = 0;
+    private boolean dEscapeActive = false, dEscapeTrigger = false;     // climbing out of a hole
+    private long dEscapeStart = 0, dEscapeAttemptAt = 0, dEscapeEndedAt = 0;
+    private int dEscapeIdx = 0;
+    private double dEscapeStartX = 0, dEscapeStartY = 0, dEscapeStartZ = 0;
+    private List<Float> dEscapeYaws = new ArrayList<>();   // auto-catch only; after a catch (or any end) stay where you are - no home teleport
     private boolean wasInGame = false;
     private int rejoinAttempts = 0;
     private long nextRejoinAt = 0, rejoinHomeAtMs = 0;
@@ -4230,6 +4235,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         private final Map<Long, Byte> kindCache = new HashMap<>();
         private final Map<Long, Boolean> nodeCache = new HashMap<>();
         private final Map<Long, Double> softCache = new HashMap<>();
+        boolean startNotFound = false, startSnappedUp = false;      // the mount is standing somewhere tight / down in a hole
 
         RideNav(ClientWorld world, int margin, int height, List<double[]> avoid, Set<Long> blocked) {
             this.world = world;
@@ -4382,7 +4388,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
 
         Result search(Vec3d startPos, Vec3d goal, double goalR, int maxNodes) {
-            int[] start = findStart(MathHelper.floor(startPos.x), MathHelper.floor(startPos.y + 0.05), MathHelper.floor(startPos.z));
+            int sy0 = MathHelper.floor(startPos.y + 0.05);
+            int[] start = findStart(MathHelper.floor(startPos.x), sy0, MathHelper.floor(startPos.z));
+            startNotFound = start == null;
+            startSnappedUp = start != null && start[1] > sy0;           // the nearest usable square is higher than where it stands: it is in a hole
             if (start == null) return new Result(2, List.of());
             double gx = goal.x;
             double gz = goal.z;
@@ -4817,6 +4826,114 @@ public class RadiantAlertClient implements ClientModInitializer {
         return out;
     }
 
+    /**
+     * The directions to try for climbing out of a hole, best first: a wall that is only one block high with room above it is a
+     * way up; open ground at the same level may lead out too; a higher wall is not a way up. Directions are at least 40° apart.
+     */
+    private List<Float> escapeYaws(MinecraftClient client, Vec3d base) {
+        int by = MathHelper.floor(base.y + 0.05);
+        List<double[]> scored = new ArrayList<>();                    // {score, yaw}
+        for (int k = 0; k < 16; k++) {
+            float yaw = k * 22.5f;
+            double fx = -Math.sin(Math.toRadians(yaw));
+            double fz = Math.cos(Math.toRadians(yaw));
+            double score = 5;                                         // nothing in the way at this level: it may lead out
+            for (double d = 1.5; d <= 4.0; d += 0.5) {
+                int cx = MathHelper.floor(base.x + fx * d);
+                int cz = MathHelper.floor(base.z + fz * d);
+                if (solidCell(client.world, cx, by, cz)) {            // a wall: a step of one block with room above is the way up
+                    boolean freeAbove = !solidCell(client.world, cx, by + 1, cz) && !solidCell(client.world, cx, by + 2, cz)
+                        && !solidCell(client.world, cx, by + 3, cz);
+                    score = freeAbove ? 10 - d : 0.2;
+                    break;
+                }
+            }
+            scored.add(new double[]{score, yaw});
+        }
+        scored.sort((a, b) -> Double.compare(b[0], a[0]));
+        List<Float> out = new ArrayList<>();
+        for (double[] sc : scored) {
+            if (sc[0] < 0.4) continue;
+            boolean apart = true;
+            for (float y : out) {
+                if (Math.abs(MathHelper.wrapDegrees((float) sc[1] - y)) < 40) apart = false;
+            }
+            if (apart) out.add((float) sc[1]);
+            if (out.size() >= 6) break;
+        }
+        return out;
+    }
+
+    private void startEscape(MinecraftClient client, Vec3d base, long now) {
+        dEscapeActive = true;
+        dEscapeStart = now;
+        dEscapeAttemptAt = 0;
+        dEscapeIdx = 0;
+        dEscapeStartX = base.x;
+        dEscapeStartY = base.y;
+        dEscapeStartZ = base.z;
+        dEscapeYaws = escapeYaws(client, base);
+        dPath = List.of();
+        dowseGoal = null;
+        dRouteLocked = false;
+        releaseKeys(client);
+        StringBuilder sb = new StringBuilder();
+        for (float y : dEscapeYaws) sb.append(String.format("%.0f ", y));
+        autoLog(String.format("DOWSE down in a hole at %.1f, %.1f, %.1f - trying to climb out, directions: %s", base.x, base.y, base.z, sb));
+    }
+
+    private void endEscape(MinecraftClient client, long now) {
+        dEscapeActive = false;
+        dEscapeEndedAt = now;
+        dWinPos = null;
+        dLongPos = null;
+        dStuckStrikes = 0;
+        releaseKeys(client);
+    }
+
+    /**
+     * Climbs out of a hole by trying: a short back-up for a run-up, then forward + sprint + jump in one direction for about 3
+     * seconds; if that does not get it up (a block higher) or out (5 blocks away), the next direction. Gives up after 20 s (warp).
+     */
+    private void dowseEscapeTick(MinecraftClient client, ClientPlayerEntity player, Entity mount, Vec3d base, long now) {
+        if (mount == null) {
+            endEscape(client, now);
+            return;
+        }
+        double moved = Math.hypot(base.x - dEscapeStartX, base.z - dEscapeStartZ);
+        if (base.y >= dEscapeStartY + 0.8 || moved > 5) {              // up, or out
+            autoLog("DOWSE climbed out of the hole");
+            endEscape(client, now);
+            dNeedReplan = true;
+            dReplanIn = 0;
+            dPath = List.of();
+            return;
+        }
+        if (now - dEscapeStart > 20000 || dEscapeYaws.isEmpty()) {
+            endEscape(client, now);
+            dowseTrapWarp(client, "could not climb out of a hole");
+            return;
+        }
+        if (dEscapeAttemptAt == 0 || now - dEscapeAttemptAt > 3200) {
+            if (dEscapeAttemptAt != 0) dEscapeIdx = (dEscapeIdx + 1) % dEscapeYaws.size();
+            dEscapeAttemptAt = now;
+            autoLog(String.format("DOWSE climbing attempt: yaw %.0f", dEscapeYaws.get(dEscapeIdx)));
+        }
+        float yaw = dEscapeYaws.get(dEscapeIdx);
+        float delta = MathHelper.wrapDegrees(yaw - player.getYaw());
+        player.setYaw(player.getYaw() + MathHelper.clamp(delta * 0.5f, -25.0f, 25.0f));
+        player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
+        boolean facing = Math.abs(delta) < 15;
+        boolean runUp = now - dEscapeAttemptAt < 500;                  // first half a second: back off a little for a run-up
+        client.options.backKey.setPressed(runUp);
+        client.options.forwardKey.setPressed(!runUp && facing);
+        client.options.sprintKey.setPressed(!runUp && facing);
+        client.options.jumpKey.setPressed(!runUp && facing);
+        client.options.leftKey.setPressed(false);
+        client.options.rightKey.setPressed(false);
+        keysHeld = true;
+    }
+
     /** Trapped (spinning round, boxed in, stuck): warp to the centre; the ride starts again from scratch once there. */
     private void dowseTrapWarp(MinecraftClient client, String why) {
         autoLog("DOWSE trapped: " + why + " - warping to /" + warpCommand());
@@ -4858,6 +4975,19 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog(String.format("DOWSE new exploring centre %.0f, %.0f", base.x, base.z));
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
+
+        // down in a hole (even one block deep, a wide mount cannot always get out by planning): try ways up until one works
+        if (dEscapeActive) {
+            dowseEscapeTick(client, player, mount, base, now);
+            return;
+        }
+        if (dEscapeTrigger) {
+            dEscapeTrigger = false;
+            if (mount != null && now - dEscapeEndedAt > 6000) {
+                startEscape(client, base, now);
+                return;
+            }
+        }
 
         // trapped in a small space (spinning round and round, or getting nowhere for a long time): just warp back to the centre
         float yawNow = player.getYaw();
@@ -5363,11 +5493,14 @@ public class RadiantAlertClient implements ClientModInitializer {
         int height = dNavHeight;
         int maxNodes = dBigSearch ? 70000 : relax ? 22000 : 12000;      // a spot behind something needs a big search to find the way round
         RideNav.Result r = nav.search(base, goal, goalRadius, maxNodes);
+        boolean holeSuspect = nav.startNotFound || nav.startSnappedUp;
         for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= 0; m2--) {
             RideNav tighter = new RideNav(client.world, m2, height, dangerZones(client), new HashSet<>(dBlocked));
             r = tighter.search(base, goal, goalRadius, maxNodes);
+            holeSuspect |= tighter.startNotFound || tighter.startSnappedUp;
             autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: status " + r.status());
         }
+        if (mount != null && r.status() == 2 && holeSuspect) dEscapeTrigger = true;       // no way out from where it stands: it is in a hole
         if (r.status() == 1 && !dAcceptPartial) r = new RideNav.Result(2, List.of());   // a route that only gets close would end in a dead end
         dPlanPartial = r.status() == 1;
         if (dPlanCount++ % 10 == 0 || r.status() == 2) {
@@ -5570,6 +5703,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dMarginBonus = 1;
                     dMarginBonusUntil = System.currentTimeMillis() + 90000;
                 }
+                if (dStuckStrikes >= 3 && mount != null) dEscapeTrigger = true;      // still stuck: it may be in a hole
                 if (dStuckStrikes % 2 == 0) dBackTicks = 30;
                 if (dStuckStrikes >= 6) {
                     dStuckStrikes = 0;

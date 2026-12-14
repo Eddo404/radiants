@@ -4011,9 +4011,6 @@ public class RadiantAlertClient implements ClientModInitializer {
                 bar.samples.clear();                                        // a new run: forget this bar's old readings
                 bar.estimate = null;
                 bar.prevProgress = -1;
-                if (client.player != null) {                                // it appears about 98 blocks from the spot
-                    bar.samples.add(new double[]{client.player.getX(), client.player.getZ(), 0.1, 1, 0});
-                }
                 scanFoundAt = 0;
                 int count = 0;
                 for (ScanBar b : scanBars.values()) if (b.dowsing) count++;
@@ -4062,6 +4059,9 @@ public class RadiantAlertClient implements ClientModInitializer {
             bar.trendAt = now;
         }
         List<double[]> list = bar.samples;
+        if (oldProgress <= 0 && list.isEmpty() && Math.abs(progress - 0.1) < 1e-9) {     // first level is the lowest: it appeared as we came into range, about 98 blocks from the spot
+            list.add(new double[]{px, pz, 0.1, 1, 0});
+        }
         double[] last = list.isEmpty() ? null : list.get(list.size() - 1);
         if (boundary > 0 || last == null || last[2] != progress || Math.hypot(last[0] - px, last[1] - pz) > 3) {
             list.add(new double[]{px, pz, progress, 0, boundary});
@@ -4438,7 +4438,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                 if (known != null && cur.g > known + 1e-9) continue;
                 expanded++;
                 double hd = Math.hypot(cur.x + 0.5 - gx, cur.z + 0.5 - gz);
-                if (hd <= goalR && Math.abs(cur.y - gy) <= (far ? 25 : 5)) {
+                if (hd <= goalR && Math.abs(cur.y - gy) <= (far ? 25 : 12)) {      // (a spot can be well below the ground it is on)
                     return new Result(cur.parent == null ? 3 : 0, simplify(build(cur)));
                 }
                 if (hd < bestH) { bestH = hd; best = cur; }
@@ -5006,6 +5006,23 @@ public class RadiantAlertClient implements ClientModInitializer {
         return out;
     }
 
+    /** Is the mount lower than the ground around it (most of the squares 2.5 blocks away are a block or more higher)? */
+    private boolean inDepression(MinecraftClient client, Vec3d base) {
+        int by = MathHelper.floor(base.y + 0.05);
+        int higher = 0;
+        for (int k = 0; k < 8; k++) {
+            double ang = k * Math.PI / 4;
+            int cx = MathHelper.floor(base.x + Math.cos(ang) * 2.5);
+            int cz = MathHelper.floor(base.z + Math.sin(ang) * 2.5);
+            int top = Integer.MIN_VALUE;                              // the height of the ground there (nearest to us)
+            for (int y = by + 3; y >= by - 2; y--) {
+                if (solidCell(client.world, cx, y, cz) && !solidCell(client.world, cx, y + 1, cz)) { top = y + 1; break; }
+            }
+            if (top >= by + 1) higher++;
+        }
+        return higher >= 5;
+    }
+
     private void startEscape(MinecraftClient client, Vec3d base, long now) {
         dEscapeActive = true;
         dEscapeStart = now;
@@ -5063,7 +5080,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         float yaw = dEscapeYaws.get(dEscapeIdx);
         float delta = MathHelper.wrapDegrees(yaw - player.getYaw());
-        player.setYaw(player.getYaw() + MathHelper.clamp(delta * 0.5f, -25.0f, 25.0f));
+        player.setYaw(player.getYaw() + MathHelper.clamp(delta * 0.4f, -12.0f, 12.0f));
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         boolean facing = Math.abs(delta) < 15;
         boolean runUp = now - dEscapeAttemptAt < 500;                  // first half a second: back off a little for a run-up
@@ -5078,8 +5095,13 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     /** Trapped (spinning round, boxed in, stuck): warp to the centre; the ride starts again from scratch once there. */
     private void dowseTrapWarp(MinecraftClient client, String why) {
-        autoLog("DOWSE trapped: " + why + " - warping to /" + warpCommand());
-        say(client, "Trapped (" + why + ") - warping back to /" + warpCommand() + ".");
+        long nowT = System.currentTimeMillis();
+        dTrapTimes.add(nowT);
+        dTrapTimes.removeIf(t -> nowT - t > 300000);
+        if (dTrapTimes.size() >= 3) dWarpAlt = (dWarpAlt + 1) % 6;          // trapped three times in 5 minutes: try the next centre
+        else if (dTrapTimes.size() <= 1) dWarpAlt = 0;
+        autoLog("DOWSE trapped: " + why + " - warping to /" + warpCommandNow());
+        say(client, "Trapped (" + why + ") - warping back to /" + warpCommandNow() + ".");
         dowseRideRetryAt = 0;
         dowseRideDisabled = false;
         dowseRideNoSpecies = 0;
@@ -5128,8 +5150,12 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (dEscapeTrigger) {
             dEscapeTrigger = false;
             if (mount != null && now - dEscapeEndedAt > 6000) {
-                startEscape(client, base, now);
-                return;
+                if (inDepression(client, base)) {                    // stuck AND lower than the ground all round: a hole
+                    startEscape(client, base, now);
+                    return;
+                }
+                autoLog("DOWSE stuck, but not in a hole - just planning another way");
+                dEscapeEndedAt = now;
             }
         }
 
@@ -5207,7 +5233,13 @@ public class RadiantAlertClient implements ClientModInitializer {
             dLastBarPos = base;
         }
         if (scanEstimate != null) dLastEstimate = scanEstimate;
-        boolean barOn = scanBarActive || now - dBarLastActiveAt < 3000;
+        if (scanFoundAt != 0) {                                    // just collected one: nothing left to look for here, carry straight on
+            dBarLastActiveAt = 0;
+            dLastEstimate = null;
+            dReturnUntil = 0;
+            dSearchUntil = 0;
+        }
+        boolean barOn = scanBarActive || (scanFoundAt == 0 && now - dBarLastActiveAt < 3000);
         if (dBarWasOn && !barOn && scanFoundAt == 0 && scanExact == null && dLastBarPos != null) {
             dReturnTo = dLastBarPos;                               // it went out of range without reaching it: go back to where it was last seen
             dReturnUntil = now + 25000;
@@ -5301,6 +5333,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         } else if ("spot".equals(mode)) {
             // a full route to the spot (less room asked for near it), followed all the way
             arrive = 1.8;
+            direct = 8;                                          // the last 8 blocks: straight at it
             goalRadius = dSpotRadius;
             dAcceptPartial = false;                              // only a complete route: one that merely gets close can end in a dead end
             dBigSearch = true;                                   // and a big search, to find the way round whatever is in the way
@@ -5316,16 +5349,16 @@ public class RadiantAlertClient implements ClientModInitializer {
             goal = dowseGoal;
         } else if ("search".equals(mode)) {
             // at the place the bar pointed to but no particle yet: ride circles round it (the particle shows up within ~18 blocks)
-            arrive = 5;
-            goalRadius = 6;
+            arrive = 8;
+            goalRadius = 8;
             if (est != null && Math.hypot(est.x - dSearchCenter.x, est.z - dSearchCenter.z) > 25) {
                 dSearchCenter = est;                                // the estimate has moved: search round the new one
                 dSearchIdx = 0;
                 dowseGoal = null;
             }
             if (dowseGoal == null) {
-                double r = 14 + 14 * (dSearchIdx / 6);
-                double ang = (dSearchIdx % 6) * Math.PI / 3.0;
+                double r = 12 + 12 * (dSearchIdx / 8);                // rings of 8 points round the estimate: 12 blocks, then 24...
+                double ang = (dSearchIdx % 8) * Math.PI / 4.0;
                 dowseGoal = new Vec3d(dSearchCenter.x + Math.cos(ang) * r, base.y, dSearchCenter.z + Math.sin(ang) * r);
                 dowseGoalAt = now;
             }
@@ -5435,8 +5468,8 @@ public class RadiantAlertClient implements ClientModInitializer {
             // nothing found: after a while allow less room, and if even that finds nothing warp back (it is probably boxed in)
             if (dNoRouteSince == 0) dNoRouteSince = now;
             long waited = now - dNoRouteSince;
-            dRelaxLevel = waited > 14000 ? 2 : waited > 6000 ? 1 : 0;
-            if (waited > 25000) {
+            dRelaxLevel = waited > 8000 ? 2 : waited > 3000 ? 1 : 0;
+            if (waited > 15000) {
                 dNoRouteSince = 0;
                 dRelaxLevel = 0;
                 dowseTrapWarp(client, "no route anywhere from here");
@@ -5565,7 +5598,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (mount != null) {
             long nowMs = System.currentTimeMillis();
             if (nowMs > dMarginBonusUntil) dMarginBonus = 0;
-            int relaxByFails = dCandFails >= 10 ? 2 : dCandFails >= 4 ? 1 : 0;
+            int relaxByFails = dCandFails >= 6 ? 2 : dCandFails >= 2 ? 1 : 0;
             margin = MathHelper.clamp(Math.max(RIDE_MARGIN, (int) Math.ceil((mount.getWidth() - 1.0) / 2.0)) + dMarginBonus
                 - Math.max(dRelaxLevel, relaxByFails), 0, 3);
             height = MathHelper.clamp(Math.max(RIDE_HEIGHT, (int) Math.ceil(player.getBoundingBox().maxY - mount.getY())), 2, 6);
@@ -5647,7 +5680,6 @@ public class RadiantAlertClient implements ClientModInitializer {
             holeSuspect |= tighter.startNotFound || tighter.startSnappedUp;
             autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: status " + r.status());
         }
-        if (mount != null && r.status() == 2 && holeSuspect) dEscapeTrigger = true;       // no way out from where it stands: it is in a hole
         if (r.status() == 1 && !dAcceptPartial) r = new RideNav.Result(2, List.of());   // a route that only gets close would end in a dead end
         dPlanPartial = r.status() == 1;
         if (dPlanCount++ % 10 == 0 || r.status() == 2) {
@@ -5950,6 +5982,13 @@ public class RadiantAlertClient implements ClientModInitializer {
         return "warp center" + centerNumber;
     }
 
+    private int dWarpAlt = 0;                         // after being trapped again and again, another centre is tried so it does not land in the same trap
+    private final List<Long> dTrapTimes = new ArrayList<>();
+
+    private String warpCommandNow() {
+        return "warp center" + (((centerNumber - 1 + dWarpAlt) % 6) + 1);
+    }
+
     private static Path centerFile() {
         return FabricLoader.getInstance().getConfigDir().resolve("radiantalert-center.txt");
     }
@@ -5985,10 +6024,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         long now = System.currentTimeMillis();
         if (now - lastHomeSentAt < 5000) return;        // already sent a moment ago
         lastHomeSentAt = now;
-        homeCooldownUntil = now + HOME_COOLDOWN_MS;
-        client.player.networkHandler.sendChatCommand(warpCommand());
-        autoLog("SENT /" + warpCommand());
-        say(client, "Sent /" + warpCommand());
+        homeCooldownUntil = now + (areaZeroMode ? 5000 : HOME_COOLDOWN_MS);   // Area Zero: start again as soon as it has arrived
+        String cmd = warpCommandNow();
+        client.player.networkHandler.sendChatCommand(cmd);
+        autoLog("SENT /" + cmd);
+        say(client, "Sent /" + cmd);
     }
 
     // ============================== Which home ==============================

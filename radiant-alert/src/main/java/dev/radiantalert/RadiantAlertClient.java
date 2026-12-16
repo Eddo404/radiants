@@ -72,6 +72,22 @@ import net.minecraft.world.RaycastContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -96,7 +112,9 @@ import java.util.stream.Stream;
  *                             after a clean-up you warp back with /warp center<N>
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
  *  /radiantalert ad <text>    runs /ad <text> now and every 5 minutes, and checks that it shows up in the global chat;
- *                             /radiantalert ad (no text) stops it
+ *                             /radiantalert ad (no text) stops it, or starts the remembered ad again
+ *  /radiantalert discord <token>  starts the Discord bot (balcheck [name], baltop) and remembers the token;
+ *                             /radiantalert discord starts it with the remembered token, ... stop stops it
  *  /radiantalert scan         Area Zero dowsing: shows the bar as warmer / colder and points at the actual spawn spot (the
  *                             dowsing particle's exact coordinates, sent within about 20 blocks); log in radiantalert-scan.txt
  *  /radiantalert stop         switch everything off and cancel what it is doing
@@ -556,6 +574,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     public void onInitializeClient() {
         loadHomeName();
         loadCenterNumber();
+        loadAdFile();
+        loadDiscordFile();
 
         ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> onEntityLoad(entity));
 
@@ -595,6 +615,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         : "Auto-rejoin OFF.");
                     return 1;
                 }))
+                .then(ClientCommandManager.literal("discord")
+                    .executes(ctx -> {
+                        discordCommand(MinecraftClient.getInstance(), null);
+                        return 1;
+                    })
+                    .then(ClientCommandManager.argument("token", StringArgumentType.greedyString()).executes(ctx -> {
+                        discordCommand(MinecraftClient.getInstance(), StringArgumentType.getString(ctx, "token"));
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("ad")
                     .executes(ctx -> {
                         adStopOrStatus(MinecraftClient.getInstance());
@@ -649,6 +678,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     resetAllFeatures(c, "Stopped.");
                     adEnabled = false;
                     adWatching = false;
+                    if (!adText.isEmpty()) saveAdFile();
                     say(c, "All automatic features are OFF.");
                     return 1;
                 }))
@@ -708,6 +738,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (client.player == null || client.world == null) { pending.clear(); return; }
 
         adTick(client);
+        discordTick(client);
         if (scanning || areaZeroMode) scanTick(client);
 
         if (pendingWormhole != null) {
@@ -1212,6 +1243,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (!text.startsWith("[RadiantAlert]") && !text.startsWith("[rec]")) listenLog("CHAT " + text);
         String lower = text.toLowerCase(Locale.ROOT);
         adCheckChat(text, lower);
+        discordChatLine(text);
         if ((areaZeroMode || autoCatchEnabled) && !text.startsWith("[RadiantAlert]") && lower.contains("paradox") && lower.contains("spawned")) {
             MinecraftClient spoonClient = MinecraftClient.getInstance();
             spoonClient.execute(() -> useAlakazamSpoon(spoonClient, "the server said a Paradox Pokémon spawned"));
@@ -4557,6 +4589,533 @@ public class RadiantAlertClient implements ClientModInitializer {
         return (float) dSideBias;
     }
 
+    // ============================== Ad: remembered in a file ==============================
+
+    private static Path adFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("radiantalert-ad.txt");
+    }
+
+    private void saveAdFile() {
+        try {
+            Files.writeString(adFile(), (adEnabled ? "on" : "off") + "\n" + adText + "\n");
+        } catch (IOException e) {
+            LOG.warn("RadiantAlert: could not save the ad", e);
+        }
+    }
+
+    private void loadAdFile() {
+        try {
+            Path f = adFile();
+            if (!Files.exists(f)) return;
+            List<String> lines = Files.readAllLines(f);
+            if (lines.size() < 2) return;
+            String text = lines.get(1).trim();
+            if (text.isEmpty()) return;
+            adText = text;
+            String norm = adNormalize(text);
+            adKey = norm.length() > 26 ? norm.substring(0, 26) : norm;
+            if (lines.get(0).trim().equals("on")) {                     // it was running when the game was closed: carry on
+                adEnabled = true;
+                adWatching = false;
+                adNextAt = System.currentTimeMillis() + 30000;
+            }
+        } catch (Throwable t) {
+            LOG.warn("RadiantAlert: could not read the saved ad", t);
+        }
+    }
+
+    // ============================== Discord bot ==============================
+    //
+    // /radiantalert discord <token> starts a Discord bot (no extra library: Discord's own gateway and REST API are spoken directly)
+    // that answers, with no prefix and in any letter case, exactly like the Python bot did:
+    //   balcheck [name]  ->  "<name> has a balance of <amount> pokédollar(s)"  (or "Error: Player Not Found"); name defaults to FCBKFC
+    //   baltop           ->  "TOP BALANCES" and the entries, one per line
+    // Instead of typing keys into the game and reading latest.log, the command is sent in the game and the reply is taken from the chat.
+
+    private static final String DISCORD_API = "https://discord.com/api/v10";
+    private static final String DISCORD_GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
+    private static final int DISCORD_INTENTS = 1 | 512 | 4096 | 32768;   // guilds, guild messages, direct messages, message content
+
+    private volatile DiscordBot discordBot = null;
+    private String discordSavedToken = "";
+    private final List<String> discordNotes = Collections.synchronizedList(new ArrayList<>());
+    private volatile Predicate<String> dcFilter = null;
+    private final List<String> dcLines = Collections.synchronizedList(new ArrayList<>());
+    private final ExecutorService discordWork = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "radiantalert-discord-commands");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static Path discordFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("radiantalert-discord.txt");
+    }
+
+    private void discordSaveFile(String token, boolean running) {
+        try {
+            Files.writeString(discordFile(), token + "\n" + (running ? "running" : "stopped") + "\n");
+        } catch (IOException e) {
+            LOG.warn("RadiantAlert: could not save the Discord token", e);
+        }
+    }
+
+    private void loadDiscordFile() {
+        try {
+            Path f = discordFile();
+            if (!Files.exists(f)) return;
+            List<String> lines = Files.readAllLines(f);
+            if (lines.isEmpty() || lines.get(0).trim().isEmpty()) return;
+            discordSavedToken = lines.get(0).trim();
+            if (lines.size() > 1 && lines.get(1).trim().equals("running")) discordStart(discordSavedToken, true);   // it was on when the game was closed
+        } catch (Throwable t) {
+            LOG.warn("RadiantAlert: could not read the saved Discord token", t);
+        }
+    }
+
+    /** Tells the player something about the bot (queued if they are not in a world yet). The token is never shown. */
+    private void discordNotice(String message) {
+        MinecraftClient c = MinecraftClient.getInstance();
+        c.execute(() -> {
+            autoLog("DISCORD " + message);
+            if (c.player != null) say(c, "[Discord] " + message);
+            else discordNotes.add(message);
+        });
+    }
+
+    private void discordTick(MinecraftClient client) {
+        if (client.player == null || discordNotes.isEmpty()) return;
+        List<String> copy;
+        synchronized (discordNotes) {
+            copy = new ArrayList<>(discordNotes);
+            discordNotes.clear();
+        }
+        for (String n : copy) say(client, "[Discord] " + n);
+    }
+
+    private void discordCommand(MinecraftClient client, String arg) {
+        String a = arg == null ? "" : arg.trim();
+        if (a.length() >= 2 && ((a.startsWith("\"") && a.endsWith("\"")) || (a.startsWith("'") && a.endsWith("'")))) {
+            a = a.substring(1, a.length() - 1).trim();
+        }
+        if (a.equalsIgnoreCase("stop")) {
+            DiscordBot b = discordBot;
+            if (b != null) b.stop();
+            discordBot = null;
+            if (!discordSavedToken.isEmpty()) discordSaveFile(discordSavedToken, false);
+            say(client, "The Discord bot is stopped.");
+            return;
+        }
+        if (a.isEmpty()) {
+            DiscordBot b = discordBot;
+            if (b != null && !b.stopped) {
+                say(client, b.botName.isEmpty() ? "The Discord bot is starting..."
+                    : "The Discord bot is online as " + b.botName + " (balcheck [name], baltop). /radiantalert discord stop stops it.");
+                return;
+            }
+            if (!discordSavedToken.isEmpty()) {
+                say(client, "Starting the Discord bot with the saved token...");
+                discordStart(discordSavedToken, false);
+                return;
+            }
+            say(client, "Usage: /radiantalert discord <bot token> - starts the bot and remembers the token for next time.");
+            return;
+        }
+        say(client, "Checking the Discord token...");
+        discordStart(a, false);
+    }
+
+    private void discordStart(String token, boolean fromFile) {
+        DiscordBot old = discordBot;
+        if (old != null) old.stop();
+        DiscordBot bot = new DiscordBot(token, fromFile);
+        discordBot = bot;
+        bot.start();
+    }
+
+    /** Every chat line goes past here: the bot is waiting for the game's answer to a command it sent. */
+    private void discordChatLine(String text) {
+        Predicate<String> f = dcFilter;
+        if (f != null && f.test(text)) dcLines.add(text);
+    }
+
+    private <T> T onGameThread(Callable<T> task, long timeoutMs) throws Exception {
+        CompletableFuture<T> f = new CompletableFuture<>();
+        MinecraftClient c = MinecraftClient.getInstance();
+        c.execute(() -> {
+            try {
+                f.complete(task.call());
+            } catch (Throwable t) {
+                f.completeExceptionally(t);
+            }
+        });
+        return f.get(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Sends a command in the game and returns the last chat line that passes the filter (null if none came, or you are not in a
+     * world). It waits at least minWaitMs (the Python bot waited half a second) and up to maxWaitMs for the first one.
+     */
+    private String discordCollect(Predicate<String> filter, String command, long minWaitMs, long maxWaitMs) throws Exception {
+        dcLines.clear();
+        dcFilter = filter;
+        try {
+            boolean sent = onGameThread(() -> {
+                MinecraftClient c = MinecraftClient.getInstance();
+                if (c.player == null || c.world == null) return false;
+                c.player.networkHandler.sendChatCommand(command);
+                return true;
+            }, 5000);
+            if (!sent) return null;
+            Thread.sleep(minWaitMs);
+            long end = System.currentTimeMillis() + maxWaitMs;
+            while (dcLines.isEmpty() && System.currentTimeMillis() < end) Thread.sleep(50);
+            if (!dcLines.isEmpty()) Thread.sleep(200);                 // let the rest of a burst of lines arrive
+            synchronized (dcLines) {
+                return dcLines.isEmpty() ? null : dcLines.get(dcLines.size() - 1);
+            }
+        } finally {
+            dcFilter = null;
+        }
+    }
+
+    /** The Discord gateway client (java.net.http, no library): heartbeats, identify, reconnects, and the two commands. */
+    private final class DiscordBot {
+        final String token;
+        final boolean fromFile;
+        final HttpClient http = HttpClient.newHttpClient();
+        final ScheduledExecutorService sched = Executors.newScheduledThreadPool(2, r -> {
+            Thread t = new Thread(r, "radiantalert-discord");
+            t.setDaemon(true);
+            return t;
+        });
+        volatile boolean stopped = false;
+        volatile WebSocket ws;
+        volatile Integer lastSeq = null;
+        volatile boolean acked = true;
+        volatile int generation = 0;
+        volatile String botName = "";
+        ScheduledFuture<?> heartbeat;
+
+        DiscordBot(String token, boolean fromFile) {
+            this.token = token;
+            this.fromFile = fromFile;
+        }
+
+        void start() {
+            sched.execute(this::begin);
+        }
+
+        void stop() {
+            stopped = true;
+            generation++;
+            try {
+                if (heartbeat != null) heartbeat.cancel(false);
+                WebSocket w = ws;
+                if (w != null) w.abort();
+            } catch (Throwable ignored) {
+                // closing anyway
+            }
+            sched.shutdownNow();
+        }
+
+        private HttpRequest.Builder request(String path) {
+            return HttpRequest.newBuilder(URI.create(DISCORD_API + path)).header("Authorization", "Bot " + token)
+                .header("User-Agent", "DiscordBot (radiantalert, 1.0)");
+        }
+
+        /** A fatal problem (the token, the intents): tell the player, stop, and do not try again. */
+        private void fatal(String message) {
+            stop();
+            if (discordBot == this) discordBot = null;
+            if (token.equals(discordSavedToken)) discordSaveFile(token, false);
+            discordNotice(message);
+        }
+
+        private String userName(JsonObject u) {
+            String name = u.has("username") ? u.get("username").getAsString() : "?";
+            String disc = u.has("discriminator") && !u.get("discriminator").isJsonNull() ? u.get("discriminator").getAsString() : "0";
+            return disc.equals("0") || disc.isEmpty() ? name : name + "#" + disc;
+        }
+
+        /** First check that the token works at all (Discord's answer to "who am I"), then connect. */
+        private void begin() {
+            try {
+                HttpResponse<String> r = http.send(request("/users/@me").GET().build(), HttpResponse.BodyHandlers.ofString());
+                int code = r.statusCode();
+                if (code == 200) {
+                    botName = userName(JsonParser.parseString(r.body()).getAsJsonObject());
+                    discordSavedToken = token;
+                    discordSaveFile(token, true);                      // remembered for next time
+                    discordNotice("The token works: bot " + botName + ". Connecting...");
+                    connect();
+                } else if (code == 401 || code == 403) {
+                    fatal("That Discord token is NOT working (Discord rejected it as invalid). In the Discord Developer Portal open your "
+                        + "application > Bot > Reset Token, then run /radiantalert discord <the new token>.");
+                } else {
+                    fatal("Could not check the Discord token (Discord answered HTTP " + code + "). Try again in a moment.");
+                }
+            } catch (Throwable t) {
+                fatal("Could not reach Discord to check the token: " + t.getMessage());
+            }
+        }
+
+        private void connect() {
+            if (stopped) return;
+            final int gen = ++generation;
+            lastSeq = null;
+            acked = true;
+            http.newWebSocketBuilder().buildAsync(URI.create(DISCORD_GATEWAY), new Listener(gen)).whenComplete((w, err) -> {
+                if (err != null) closed(gen, -1, String.valueOf(err));
+                else ws = w;
+            });
+        }
+
+        private void reconnectSoon(String why) {
+            if (stopped) return;
+            generation++;                                              // anything still coming from the old connection is ignored
+            try {
+                if (heartbeat != null) heartbeat.cancel(false);
+                WebSocket w = ws;
+                if (w != null) w.abort();
+            } catch (Throwable ignored) {
+                // gone anyway
+            }
+            autoLog("DISCORD connection lost (" + why + ") - reconnecting in 5 s");
+            if (!sched.isShutdown()) sched.schedule(this::connect, 5, TimeUnit.SECONDS);
+        }
+
+        private void closed(int gen, int code, String reason) {
+            if (gen != generation || stopped) return;
+            if (code == 4004) {
+                fatal("That Discord token is NOT working (Discord closed the connection: authentication failed). Reset the token in the "
+                    + "Developer Portal and run /radiantalert discord <the new token>.");
+            } else if (code == 4013 || code == 4014) {
+                fatal("Discord refused the connection (" + code + "): in the Developer Portal open your application > Bot and turn on "
+                    + "\"Message Content Intent\" (Privileged Gateway Intents), then run /radiantalert discord again.");
+            } else if (code == 4010 || code == 4011 || code == 4012) {
+                fatal("Discord closed the connection (" + code + ": " + reason + "). The bot cannot start like this.");
+            } else {
+                reconnectSoon(code + " " + reason);
+            }
+        }
+
+        private void sendGateway(JsonObject o) {
+            WebSocket w = ws;
+            if (w != null) w.sendText(o.toString(), true);
+        }
+
+        private void sendHeartbeat() {
+            if (stopped) return;
+            if (!acked) {                                              // no answer to the last one: the connection is dead
+                reconnectSoon("no heartbeat answer");
+                return;
+            }
+            acked = false;
+            JsonObject o = new JsonObject();
+            o.addProperty("op", 1);
+            Integer seq = lastSeq;
+            if (seq == null) o.add("d", com.google.gson.JsonNull.INSTANCE);
+            else o.addProperty("d", seq);
+            sendGateway(o);
+        }
+
+        private void identify() {
+            JsonObject props = new JsonObject();
+            props.addProperty("os", "windows");
+            props.addProperty("browser", "radiantalert");
+            props.addProperty("device", "radiantalert");
+            JsonObject d = new JsonObject();
+            d.addProperty("token", token);
+            d.addProperty("intents", DISCORD_INTENTS);
+            d.add("properties", props);
+            JsonObject o = new JsonObject();
+            o.addProperty("op", 2);
+            o.add("d", d);
+            sendGateway(o);
+        }
+
+        private void handle(String message) {
+            JsonObject o = JsonParser.parseString(message).getAsJsonObject();
+            if (o.has("s") && !o.get("s").isJsonNull()) lastSeq = o.get("s").getAsInt();
+            int op = o.get("op").getAsInt();
+            switch (op) {
+                case 10 -> {                                           // hello: start the heartbeat, say who we are
+                    long interval = o.getAsJsonObject("d").get("heartbeat_interval").getAsLong();
+                    if (heartbeat != null) heartbeat.cancel(false);
+                    acked = true;
+                    heartbeat = sched.scheduleAtFixedRate(this::sendHeartbeat, (long) (interval * Math.random()), interval, TimeUnit.MILLISECONDS);
+                    identify();
+                }
+                case 11 -> acked = true;
+                case 1 -> sendHeartbeat();
+                case 7, 9 -> reconnectSoon("discord asked for a reconnect");
+                case 0 -> dispatch(o);
+                default -> { }
+            }
+        }
+
+        private void dispatch(JsonObject o) {
+            String t = o.has("t") && !o.get("t").isJsonNull() ? o.get("t").getAsString() : "";
+            JsonObject d = o.has("d") && o.get("d").isJsonObject() ? o.getAsJsonObject("d") : new JsonObject();
+            if (t.equals("READY")) {
+                if (d.has("user") && d.get("user").isJsonObject()) botName = userName(d.getAsJsonObject("user"));
+                discordNotice("Logged in as " + botName + ". It answers balcheck [name] and baltop.");
+            } else if (t.equals("MESSAGE_CREATE")) {
+                onMessage(d);
+            }
+        }
+
+        /** Words of a message; "quoted words" stay together (like the command parser of the Python bot). */
+        private List<String> splitArgs(String text) {
+            List<String> out = new ArrayList<>();
+            StringBuilder cur = new StringBuilder();
+            boolean quoted = false;
+            boolean any = false;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c == '"') {
+                    quoted = !quoted;
+                    any = true;
+                } else if (Character.isWhitespace(c) && !quoted) {
+                    if (any) { out.add(cur.toString()); cur.setLength(0); any = false; }
+                } else {
+                    cur.append(c);
+                    any = true;
+                }
+            }
+            if (any) out.add(cur.toString());
+            return out;
+        }
+
+        private void onMessage(JsonObject d) {
+            JsonObject author = d.has("author") && d.get("author").isJsonObject() ? d.getAsJsonObject("author") : null;
+            if (author != null && author.has("bot") && !author.get("bot").isJsonNull() && author.get("bot").getAsBoolean()) return;   // never answers bots
+            String content = d.has("content") && !d.get("content").isJsonNull() ? d.get("content").getAsString() : "";
+            if (!d.has("channel_id")) return;
+            String channel = d.get("channel_id").getAsString();
+            List<String> parts = splitArgs(content.strip());
+            if (parts.isEmpty()) return;
+            String cmd = parts.get(0).toLowerCase(Locale.ROOT);                 // case-insensitive, no prefix
+            if (cmd.equals("balcheck")) {
+                String target = parts.size() > 1 ? parts.get(1) : "FCBKFC";
+                discordWork.execute(() -> run("balcheck " + target, () -> {
+                    balCheck(channel, target);
+                    return null;
+                }));
+            } else if (cmd.equals("baltop")) {
+                discordWork.execute(() -> run("baltop", () -> baltop(channel)));
+            }
+        }
+
+        private void run(String what, Callable<Void> job) {
+            try {
+                autoLog("DISCORD command: " + what);
+                job.call();
+            } catch (Throwable t) {
+                autoLog("DISCORD command failed: " + what + " - " + t);
+            }
+        }
+
+        private void balCheck(String channel, String target) throws Exception {
+            // the game says: "<name> has a balance of <amount> pokédollar(s)" after the small-caps "ʙᴀʟᴀɴᴄᴇ > "; or "Player not found!"
+            String line = discordCollect(l -> {
+                String lc = l.toLowerCase(Locale.ROOT);
+                return lc.contains("ʙᴀʟᴀɴᴄᴇ > ") || lc.contains("player not found!");
+            }, "balanceother " + target, 500, 3000);
+            if (line == null) return;
+            String lc = line.toLowerCase(Locale.ROOT);
+            String balance;
+            if (lc.contains("player not found!")) {
+                balance = "Error: Player Not Found";
+            } else {
+                int i = lc.indexOf("has a balance of ");
+                if (i < 0) return;
+                String rest = lc.substring(i + "has a balance of ".length());
+                int j = rest.indexOf(" pokédollar(s)");
+                balance = j >= 0 ? rest.substring(0, j) : rest;
+            }
+            if (!balance.equals("Error: Player Not Found")) send(channel, target + " has a balance of " + balance + " pokédollar(s)");
+            else send(channel, balance);
+        }
+
+        private Void baltop(String channel) throws Exception {
+            String key = "top balances ▶ ";
+            String line = discordCollect(l -> l.toLowerCase(Locale.ROOT).contains(key), "baltop", 500, 3000);
+            if (line == null) return null;
+            int i = line.toLowerCase(Locale.ROOT).indexOf(key);
+            String after = line.substring(i + key.length());
+            String[] entries = after.split("(?:\\\\n|\\n)● ", -1);      // the entries are separated by a new line and a bullet
+            StringBuilder out = new StringBuilder("TOP BALANCES");
+            for (int k = 0; k < entries.length - 1; k++) out.append(" \n").append(entries[k + 1]);
+            send(channel, out.toString());
+            return null;
+        }
+
+        private void send(String channel, String content) throws Exception {
+            JsonObject body = new JsonObject();
+            body.addProperty("content", content);
+            for (int attempt = 0; attempt < 3; attempt++) {
+                HttpResponse<String> r = http.send(request("/channels/" + channel + "/messages").header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build(), HttpResponse.BodyHandlers.ofString());
+                if (r.statusCode() == 429) {                           // rate limited: wait as long as Discord says
+                    double wait = 1.0;
+                    try {
+                        wait = JsonParser.parseString(r.body()).getAsJsonObject().get("retry_after").getAsDouble();
+                    } catch (Throwable ignored) {
+                        // use 1 s
+                    }
+                    Thread.sleep((long) (wait * 1000) + 100);
+                    continue;
+                }
+                if (r.statusCode() >= 300) autoLog("DISCORD could not send a message: HTTP " + r.statusCode() + " " + r.body());
+                return;
+            }
+        }
+
+        private final class Listener implements WebSocket.Listener {
+            private final int gen;
+            private final StringBuilder buf = new StringBuilder();
+
+            Listener(int gen) {
+                this.gen = gen;
+            }
+
+            @Override
+            public void onOpen(WebSocket w) {
+                w.request(1);
+            }
+
+            @Override
+            public CompletionStage<?> onText(WebSocket w, CharSequence data, boolean last) {
+                buf.append(data);
+                if (last) {
+                    String msg = buf.toString();
+                    buf.setLength(0);
+                    if (gen == generation) {
+                        try {
+                            handle(msg);
+                        } catch (Throwable t) {
+                            autoLog("DISCORD error handling a message: " + t);
+                        }
+                    }
+                }
+                w.request(1);
+                return null;
+            }
+
+            @Override
+            public CompletionStage<?> onClose(WebSocket w, int code, String reason) {
+                closed(gen, code, reason);
+                return null;
+            }
+
+            @Override
+            public void onError(WebSocket w, Throwable error) {
+                closed(gen, -1, String.valueOf(error));
+            }
+        }
+    }
+
     // ============================== /radiantalert ad ==============================
 
     private static String adNormalize(String text) {
@@ -4586,6 +5145,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         adOk = 0;
         adFail = 0;
         adRetried = false;
+        saveAdFile();
         autoLog("AD started: /ad " + adText);
         say(client, "Ad on: I'll run /ad " + adText + " now and then every 5 minutes, and check that it shows in the global chat. "
             + "Stop with /radiantalert ad (no text) or /radiantalert stop.");
@@ -4593,11 +5153,17 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     private void adStopOrStatus(MinecraftClient client) {
         if (!adEnabled) {
+            if (!adText.isEmpty()) {                                  // the ad is remembered: start it again
+                say(client, "Using the saved ad: /ad " + adText);
+                adStart(client, adText);
+                return;
+            }
             say(client, "Usage: /radiantalert ad <the text of the ad> - runs /ad <text> every 5 minutes and checks it shows in the global chat.");
             return;
         }
         adEnabled = false;
         adWatching = false;
+        saveAdFile();
         autoLog("AD stopped after " + adCount + " sent (" + adOk + " seen in chat, " + adFail + " not seen)");
         say(client, "Ad off. " + adCount + " sent: " + adOk + " seen in the global chat, " + adFail + " not seen.");
     }

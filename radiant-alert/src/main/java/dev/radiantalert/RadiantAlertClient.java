@@ -659,8 +659,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     areaZeroMode = true;
                     autoCatchEnabled = true;
                     autoCleanEnabled = true;
-                    say(c, "Area Zero mode ON (everything else is off): I'll get on Ursaluna and ride around looking for dowsing spots (keep the Zygarde Cube in your inventory), "
-                        + "catch radiants/shinies and clean up. After a catch I stay where I am (no home teleport); "
+                    say(c, "Area Zero mode ON (everything else is off). After a catch I stay where I am; "
                         + "after a clean-up I warp back with /" + warpCommand() + ". Stop with /radiantalert stop.");
                     return 1;
                 }))
@@ -5333,7 +5332,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     private Vec3d dowseGoal = null;                      // where it is wandering to
     private long dowseGoalAt = 0, dowseRideRetryAt = 0, dowseTrackStart = 0, dowseLastFound = 0, dowseForceUntil = 0, dowseSpotWaitSince = 0;
     private boolean dowseRideDisabled = false, dowseCubeWarned = false, dowseOutsideWarned = false;
-    private int dowseRideNoSpecies = 0;
+    private int dowseRideNoSpecies = 0, dCubeMissing = 0;
+    private long dowseCubeAlertAt = 0;
     private int dowseCount = 0, dowseStuckResets = 0;
     private int dTicks = 0;
     private String dMode = "";
@@ -5438,8 +5438,26 @@ public class RadiantAlertClient implements ClientModInitializer {
         rideRetriedSend = false;
         hStage = hEntity != null ? HStage.APPROACH : HStage.SELECT;
         autoLog("RIDE start Ursaluna slot=" + (slot + 1) + " alreadyOut=" + (hEntity != null) + " partyStateOut=" + stateOut);
-        say(client, hEntity != null ? "Getting on your Ursaluna." : "Sending out your Ursaluna (party slot " + (slot + 1) + ") to ride it.");
         return true;
+    }
+
+    /** The hunt needs a Zygarde Cube in the inventory: without one it does not start, and says so (at once, then every 30 seconds). */
+    private boolean dowseCubeOk(MinecraftClient client) {
+        ClientPlayerEntity player = client.player;
+        if (player == null) return false;
+        if (hasZygardeCube(player)) {
+            dCubeMissing = 0;
+            dowseCubeAlertAt = 0;
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (now - dowseCubeAlertAt > 30000) {
+            dowseCubeAlertAt = now;
+            autoLog("DOWSE not starting: no Zygarde Cube in the inventory");
+            say(client, "There is NO Zygarde Cube in your inventory - Area Zero hunting won't start without one. Put it in your inventory and it starts by itself.");
+            player.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 0.6f);
+        }
+        return false;
     }
 
     private void startDowse(MinecraftClient client) {
@@ -5458,7 +5476,6 @@ public class RadiantAlertClient implements ClientModInitializer {
             dowseRideRetryAt = 0;
             resetDowseDeep();
             autoLog(String.format("DOWSE start: exploring around %.0f, %.0f (radius %.0f)", dowseOriginX, dowseOriginZ, DOWSE_RADIUS));
-            say(client, "Area Zero: getting on Ursaluna and looking for dowsing spots (the Zygarde Cube stays in your inventory). Stop with /radiantalert stop.");
         }
         task = Task.DOWSE;
         dTicks = 0;
@@ -5610,7 +5627,6 @@ public class RadiantAlertClient implements ClientModInitializer {
         dSpotGiveUps = 0;
         dDirectUntil = 0;
         autoLog("DOWSE cannot get to the spot at " + (spot == null ? "?" : xyz(spot)) + " (" + why + ") - ignoring it and looking for another");
-        say(client, "Can't get to that dowsing spot (" + why + ") - skipping it and looking for another.");
     }
 
     /** Is the mount lower than the ground around it (most of the squares 2.5 blocks away are a block or more higher)? */
@@ -5777,7 +5793,6 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
         autoLog("DOWSE trapped: " + why + " - starting the hunt over from here");
-        say(client, "Stuck (" + why + ") - starting the hunt over from here.");
         dowseStarted = false;                                        // a clean start, like /radiantalert areazero
         resetDowseDeep();
         homeCooldownUntil = nowT + 1500;
@@ -5861,10 +5876,16 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
 
-        // the Zygarde Cube only has to be in the inventory
-        if (dTicks == 15 && !dowseCubeWarned && !hasZygardeCube(player)) {
-            dowseCubeWarned = true;
-            say(client, "No Zygarde Cube in your inventory - the dowsing bar may not show up without it.");
+        // the Zygarde Cube has to stay in the inventory: if it is gone for 3 seconds the hunt stops (and says so, see dowseCubeOk)
+        if (dTicks % 20 == 0) {
+            if (hasZygardeCube(player)) {
+                dCubeMissing = 0;
+            } else if (++dCubeMissing >= 3) {
+                autoLog("DOWSE no Zygarde Cube in the inventory - stopping");
+                stopDowse(client, "");
+                dowseCubeAlertAt = 0;
+                return;
+            }
         }
 
         // Ursaluna: the hunt is never done on foot - throw it out nearby and get on, again and again until riding
@@ -6857,7 +6878,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
         // Area Zero: ride Ursaluna with the Zygarde Cube in hand and hunt dowsing spots whenever nothing else is going on
-        if (areaZeroMode && autoCatchEnabled && task == Task.IDLE && inAreaZero(client)) startDowse(client);
+        if (areaZeroMode && autoCatchEnabled && task == Task.IDLE && inAreaZero(client) && dowseCubeOk(client)) startDowse(client);
     }
 
     // ============================== Party ==============================
@@ -7456,9 +7477,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         hStage = hEntity != null ? HStage.APPROACH : HStage.SELECT;
         autoLog("HOOPA start " + label + " slot=" + (slot + 1) + " state=" + state + " alreadyOut=" + (hEntity != null)
             + " fromWormhole=" + returnToWormhole);
-        say(client, hEntity != null
-            ? "Your " + label + " is already out - putting it on your shoulder."
-            : "Sending out your " + label + " (party slot " + (slot + 1) + ").");
+        if (!(areaZeroMode && ZYGARDE_SPECIES.equalsIgnoreCase(species))) {
+            say(client, hEntity != null
+                ? "Your " + label + " is already out - putting it on your shoulder."
+                : "Sending out your " + label + " (party slot " + (slot + 1) + ").");
+        }
         return true;
     }
 
@@ -7860,6 +7883,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private void stopHoopa(MinecraftClient client, String message) {
+        boolean quietHunt = areaZeroMode && (rideMode || ZYGARDE_SPECIES.equalsIgnoreCase(shoulderSpecies));   // Area Zero: only in the log
         boolean backToWormhole = hoopaReturn;
         hoopaReturn = false;
         rideMode = false;
@@ -7875,7 +7899,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             hPrevSlot = -1;
         }
         autoLog("HOOPA stop: " + message);
-        say(client, message);
+        if (!quietHunt) say(client, message);
         if (backToWormhole) {            // carry on with the wormhole run
             task = Task.WORMHOLE;
             wStage = WStage.ARRIVED;

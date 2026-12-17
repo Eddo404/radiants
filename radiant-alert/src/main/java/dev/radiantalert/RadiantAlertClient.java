@@ -502,7 +502,12 @@ public class RadiantAlertClient implements ClientModInitializer {
     private final Map<UUID, PokemonEntity> dangerMons = new HashMap<>();   // wild Alphas / Paradox Pokémon that are not catch targets: they kill the rider
     private final Set<UUID> dangerSeen = new HashSet<>();
     private final Set<UUID> spoonHandled = new HashSet<>();
-    private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0;
+    private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0;
+    private boolean dLastExhausted = false;                // the last route search ran out of squares to try: the goal cannot be reached
+    private double dSpotBestDist = 1e9;
+    private long dSpotBestAt = 0;
+    private final List<double[]> dIgnoredSpots = new ArrayList<>();      // spots that cannot be reached: {x, z}
+    private static final String ZYGARDE_SPECIES = "zygarde";
     private boolean dAcceptPartial = true, dBigSearch = false, dFwdPressed = false, rideRecallFirst = false, rideRetriedSend = false;
     private double[] dFleeZone = null;                     // {x, z, radius, cost}: keeps routes away from the Alpha / Paradox being fled
     private double dSideBias = 0, dWinYaw = 0;
@@ -3726,6 +3731,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         double prevProgress = -1;
         long trendAt = 0;
         long lastEstimateAt = 0;
+        boolean ignored = false;      // its spot cannot be reached: never chosen
     }
 
     private void scanLog(String line) {
@@ -3949,7 +3955,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (client.player == null) return;
         Vec3d pp = client.player.getPos();
         // a spot that has stopped sending particles while we are close is gone
-        scanExacts.values().removeIf(e -> (now - e[3] > 6000 && Math.hypot(pp.x - e[0], pp.z - e[2]) < 15) || now - e[3] > 40000);
+        scanExacts.values().removeIf(e -> (now - e[3] > 6000 && Math.hypot(pp.x - e[0], pp.z - e[2]) < 15) || now - e[3] > 40000
+            || isIgnoredSpot(e[0], e[2]));
         double[] best = null;
         double bestD = Double.MAX_VALUE;
         double[] cur = null;
@@ -3970,11 +3977,11 @@ public class RadiantAlertClient implements ClientModInitializer {
     /** Several dowsing bars can exist at once (one per spot within range): only the closest one - the highest level - is used. */
     private void scanSelectActive() {
         ScanBar best = null;
-        if (scanActiveBar != null && scanActiveBar.dowsing && scanBars.containsValue(scanActiveBar)) {
+        if (scanActiveBar != null && scanActiveBar.dowsing && !scanActiveBar.ignored && scanBars.containsValue(scanActiveBar)) {
             best = scanActiveBar;                                     // already working on one: stay with it, even if another gets closer
         } else {
             for (ScanBar b : scanBars.values()) {
-                if (!b.dowsing) continue;
+                if (!b.dowsing || b.ignored) continue;
                 if (best == null || b.progress > best.progress + 1e-9
                         || (Math.abs(b.progress - best.progress) < 1e-9 && b.addedAt < best.addedAt)) best = b;
             }
@@ -4290,7 +4297,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         private final Map<Long, Boolean> nodeCache = new HashMap<>();
         private final Map<Long, Double> softCache = new HashMap<>();
         long budgetMs = 250;                                          // a search never takes longer than this (no long stalls)
-        boolean startNotFound = false, startSnappedUp = false;      // the mount is standing somewhere tight / down in a hole
+        boolean startNotFound = false, startSnappedUp = false, exhausted = false;      // the mount is standing somewhere tight / down in a hole
 
         RideNav(ClientWorld world, int margin, int height, List<double[]> avoid, Set<Long> blocked) {
             this.world = world;
@@ -4447,6 +4454,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             int[] start = findStart(MathHelper.floor(startPos.x), sy0, MathHelper.floor(startPos.z));
             startNotFound = start == null;
             startSnappedUp = start != null && start[1] > sy0;           // the nearest usable square is higher than where it stands: it is in a hole
+            exhausted = false;
             if (start == null) return new Result(2, List.of());
             double gx = goal.x;
             double gz = goal.z;
@@ -4502,6 +4510,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     open.add(new N(nx, ny, nz, ng, ng + 1.4 * nh, cur));
                 }
             }
+            exhausted = open.isEmpty() && expanded < maxNodes;           // every square that can be reached was tried: it really is out of reach
             if (best != first && startH - bestH > 12) return new Result(1, simplify(build(best)));   // not all the way, but clearly closer
             return new Result(2, List.of());
         }
@@ -5447,6 +5456,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             dowseRideDisabled = false;
             dowseCubeWarned = false;
             dowseRideRetryAt = 0;
+            resetDowseDeep();
             autoLog(String.format("DOWSE start: exploring around %.0f, %.0f (radius %.0f)", dowseOriginX, dowseOriginZ, DOWSE_RADIUS));
             say(client, "Area Zero: getting on Ursaluna and looking for dowsing spots (the Zygarde Cube stays in your inventory). Stop with /radiantalert stop.");
         }
@@ -5572,6 +5582,37 @@ public class RadiantAlertClient implements ClientModInitializer {
         return out;
     }
 
+    private boolean isIgnoredSpot(double x, double z) {
+        for (double[] e : dIgnoredSpots) {
+            if (Math.hypot(x - e[0], z - e[1]) < 5) return true;
+        }
+        return false;
+    }
+
+    /** A spot that cannot be reached (out of reach, across water...): forget it and its bar, and look for a different one. */
+    private void dowseIgnoreSpot(MinecraftClient client, String why) {
+        Vec3d spot = scanExact;
+        if (spot != null) {
+            dIgnoredSpots.add(new double[]{spot.x, spot.z});
+            if (dIgnoredSpots.size() > 30) dIgnoredSpots.remove(0);
+        }
+        ScanBar bar = scanActiveBar;
+        if (bar != null) bar.ignored = true;
+        scanExacts.values().removeIf(e -> isIgnoredSpot(e[0], e[2]));
+        scanExact = null;
+        scanSelectActive();                                         // another bar, if there is one
+        dowseGoal = null;
+        dPath = List.of();
+        dNextPath = null;
+        dNextGoal = null;
+        dRouteLocked = false;
+        dSpotRadius = 3;
+        dSpotGiveUps = 0;
+        dDirectUntil = 0;
+        autoLog("DOWSE cannot get to the spot at " + (spot == null ? "?" : xyz(spot)) + " (" + why + ") - ignoring it and looking for another");
+        say(client, "Can't get to that dowsing spot (" + why + ") - skipping it and looking for another.");
+    }
+
     /** Is the mount lower than the ground around it (most of the squares 2.5 blocks away are a block or more higher)? */
     private boolean inDepression(MinecraftClient client, Vec3d base) {
         int by = MathHelper.floor(base.y + 0.05);
@@ -5659,27 +5700,87 @@ public class RadiantAlertClient implements ClientModInitializer {
         keysHeld = true;
     }
 
-    /** Trapped (spinning round, boxed in, stuck): warp to the centre; the ride starts again from scratch once there. */
+    /** Forgets everything the hunt remembers about routes, blocks, escapes and goals (not the spots and bars it has found). */
+    private void resetDowseDeep() {
+        dowseGoal = null;
+        dMode = "";
+        dPath = List.of();
+        dPathIndex = 0;
+        dPlanGoal = null;
+        dReplanIn = 0;
+        dFailedPlans = 0;
+        dStuckTicks = 0;
+        dStuckStrikes = 0;
+        dBackTicks = 0;
+        dBlocked.clear();
+        dNextPath = null;
+        dNextGoal = null;
+        dNextCands.clear();
+        dNextTries = 0;
+        dCands.clear();
+        dCandFails = 0;
+        dNav = null;
+        dNavAt = 0;
+        dNavMargin = -1;
+        dNavHeight = -1;
+        dNavBlocked = -1;
+        dMarginBonus = 0;
+        dMarginBonusUntil = 0;
+        dRelaxLevel = 0;
+        dNoRouteSince = 0;
+        dRouteLocked = false;
+        dNeedReplan = false;
+        dSprinting = false;
+        dAlignTicks = 0;
+        dFwdTicks = 0;
+        dFwdPressed = false;
+        dEscapeActive = false;
+        dEscapeTrigger = false;
+        dEscapeEndedAt = 0;
+        dFleeZone = null;
+        dSpotRadius = 3;
+        dSpotGiveUps = 0;
+        dDirectUntil = 0;
+        dSearchUntil = 0;
+        dSearchIdx = 0;
+        dSearchCenter = null;
+        dReturnUntil = 0;
+        dLegFailRounds = 0;
+        dWinPos = null;
+        dLongPos = null;
+        dWinYaw = 0;
+        dSideBias = 0;
+        dBrakeTicks = 0;
+        dSlow = false;
+        dZygardeTries = 0;
+        dowseSpotWaitSince = 0;
+    }
+
+    /**
+     * Trapped (spinning round, boxed in, stuck): start the hunt over from where it is, exactly like /radiantalert stop followed by
+     * /radiantalert areazero - no teleport. Only if that did not help five times in three minutes does it warp to the centre.
+     */
     private void dowseTrapWarp(MinecraftClient client, String why) {
         long nowT = System.currentTimeMillis();
         dTrapTimes.add(nowT);
-        dTrapTimes.removeIf(t -> nowT - t > 300000);
-        if (dTrapTimes.size() >= 3) dWarpAlt = (dWarpAlt + 1) % 6;          // trapped three times in 5 minutes: try the next centre
-        else if (dTrapTimes.size() <= 1) dWarpAlt = 0;
-        autoLog("DOWSE trapped: " + why + " - warping to /" + warpCommandNow());
-        say(client, "Trapped (" + why + ") - warping back to /" + warpCommandNow() + ".");
+        dTrapTimes.removeIf(t -> nowT - t > 180000);
         dowseRideRetryAt = 0;
         dowseRideDisabled = false;
         dowseRideNoSpecies = 0;
-        dowseGoal = null;
-        dPath = List.of();
-        dNextPath = null;
-        dNextGoal = null;
-        dWinPos = null;
-        dLongPos = null;
-        dRouteLocked = false;
         stopDowse(client, "");
-        sendWarpCenter(client);
+        if (dTrapTimes.size() >= 5) {
+            dTrapTimes.clear();
+            autoLog("DOWSE trapped again and again (" + why + ") - warping to /" + warpCommand());
+            say(client, "Trapped again and again (" + why + ") - warping back to /" + warpCommand() + ".");
+            resetDowseDeep();
+            sendWarpCenter(client);
+            return;
+        }
+        autoLog("DOWSE trapped: " + why + " - starting the hunt over from here");
+        say(client, "Stuck (" + why + ") - starting the hunt over from here.");
+        dowseStarted = false;                                        // a clean start, like /radiantalert areazero
+        resetDowseDeep();
+        homeCooldownUntil = nowT + 1500;
     }
 
     private void dowseTick(MinecraftClient client, ClientPlayerEntity player) {
@@ -5771,6 +5872,10 @@ public class RadiantAlertClient implements ClientModInitializer {
             releaseKeys(client);
             if (now >= dowseRideRetryAt) {
                 dowseRideRetryAt = now + 4000;
+                if (dZygardeTries < 2) {                             // Zygarde goes on the shoulder first (nothing happens if it is already there)
+                    dZygardeTries++;
+                    if (startShoulder(client, false, ZYGARDE_SPECIES, false, false)) return;
+                }
                 if (startRide(client, false)) return;                // runs as its own task; the hunt restarts when it is done
                 if (dowseRideDisabled) say(client, "No Ursaluna in your party - going on foot.");
             }
@@ -5905,12 +6010,22 @@ public class RadiantAlertClient implements ClientModInitializer {
             dBigSearch = true;                                   // and a big search, to find the way round whatever is in the way
             dPlanTight = true;
             dSearchUntil = 0;
-            if (dowseGoal == null || dowseGoal.distanceTo(scanExact) > 3) {      // only when another spot became the closest
+            double dSpotNow = Math.hypot(base.x - scanExact.x, base.z - scanExact.z);
+            if (dowseGoal == null || dowseGoal.distanceTo(scanExact) > 3) {      // a new spot
                 dSpotRadius = 3;
+                dSpotGiveUps = 0;
+                dSpotBestDist = dSpotNow;
+                dSpotBestAt = now;
                 dowseGoal = scanExact;
                 dPlanGoal = null;
                 dPath = List.of();
                 dReplanIn = 0;
+            } else if (dSpotNow < dSpotBestDist - 4) {
+                dSpotBestDist = dSpotNow;
+                dSpotBestAt = now;
+            } else if (now - dSpotBestAt > 45000 && dSpotNow > 9) {              // not getting any closer for a long time
+                dowseIgnoreSpot(client, "no closer to it after 45 s");
+                return;
             }
             goal = dowseGoal;
         } else if ("search".equals(mode)) {
@@ -5921,6 +6036,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 dSearchCenter = est;                                // the estimate has moved: search round the new one
                 dSearchIdx = 0;
                 dowseGoal = null;
+                dNextPath = null;
+                dNextGoal = null;
             }
             if (dowseGoal == null) {
                 double r = 12 + 12 * (dSearchIdx / 8);                // rings of 8 points round the estimate: 12 blocks, then 24...
@@ -5929,6 +6046,9 @@ public class RadiantAlertClient implements ClientModInitializer {
                 dowseGoalAt = now;
             }
             goal = dowseGoal;
+            if (dowseGoal != null && dNextPath == null && !dPath.isEmpty() && dNextTries < 6 && remainingRoute() < 45) {
+                planNextSearchRoute(client, player, mount);
+            }
         } else if ("bar".equals(mode)) {
             // keep working out where it is: the route is only changed when the estimate has moved well away from where it leads
             arrive = 6;
@@ -6020,7 +6140,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dPath = List.of();
                 }
             }
-            if (dowseGoal != null && dNextPath == null && !dPath.isEmpty() && dNextTries < 12 && remainingRoute() < 50) {
+            if (dowseGoal != null && dNextPath == null && !dPath.isEmpty() && dNextTries < 30 && remainingRoute() < 90) {
                 planNextRoute(client, player, mount);
             }
             if (dowseGoal != null) {
@@ -6106,7 +6226,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dRouteLocked = false;
                 } else if ("search".equals(mode)) {
                     dSearchIdx++;                                            // on to the next point of the circle
-                    dowseGoal = null;
+                    if (dNextPath != null && dNextGoal != null) takeNextRoute();
+                    else dowseGoal = null;
                 } else if ("bar".equals(mode)) {
                     if (est != null && Math.hypot(est.x - goal.x, est.z - goal.z) > 8) {
                         dowseGoal = null;                                    // the estimate has moved while riding: carry on to the new one
@@ -6129,9 +6250,15 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             case 2 -> {                                                      // no route found at all (it keeps heading for the goal meanwhile)
                 autoLog("DOWSE no route to the " + mode + " goal");
-                if ("spot".equals(mode)) {                            // no complete route that close: allow ending a little further away, as a last resort straight at it
-                    if (dSpotRadius >= 9) dDirectUntil = now + 8000;
-                    else dSpotRadius += 3;
+                if ("spot".equals(mode)) {                            // no complete route that close: allow ending a little further away (up to 6 blocks)
+                    if (dSpotRadius < 6) {
+                        dSpotRadius++;
+                    } else if (dLastExhausted || ++dSpotGiveUps >= 2) {   // every square that can be reached was tried, or it failed twice
+                        dowseIgnoreSpot(client, dLastExhausted ? "out of reach or across water" : "no route found");
+                        return;
+                    } else {
+                        dDirectUntil = now + 6000;                        // once more, straight at it
+                    }
                 }
                 if (!"spot".equals(mode) && !"bar".equals(mode) && !"search".equals(mode)) {
                     if ("wander".equals(mode) && dowseGoal != null) dowseBadCells.add(cellKey(dowseGoal.x, dowseGoal.z));
@@ -6202,17 +6329,23 @@ public class RadiantAlertClient implements ClientModInitializer {
         return total;
     }
 
-    /** Plans the next route from the end of the current one, a couple of points per tick, so it never has to stop at the end of a route. */
+    /** Plans the next route from the end of the current one, a few points per tick, so it never has to stop at the end of a route. */
     private void planNextRoute(MinecraftClient client, ClientPlayerEntity player, Entity mount) {
         BlockPos endBp = dPath.get(dPath.size() - 1);
         Vec3d end = new Vec3d(endBp.getX() + 0.5, endBp.getY(), endBp.getZ() + 0.5);
         if (dNextCands.isEmpty()) dNextCands = wanderCandidates(client, end);
+        if (dNextTries >= 6 && dNextTries % 6 == 0) {                // the far ones keep failing: a nearer point in any direction will do
+            for (int k = 0; k < 8; k++) {
+                double a = k * Math.PI / 4;
+                dNextCands.add(0, new Vec3d(end.x + Math.cos(a) * 35, end.y, end.z + Math.sin(a) * 35));
+            }
+        }
         RideNav nav = rideNav(client, player, mount);
-        nav.budgetMs = 140;
-        for (int tries = 0; tries < 2 && !dNextCands.isEmpty(); tries++) {
+        nav.budgetMs = 150;
+        for (int tries = 0; tries < 3 && !dNextCands.isEmpty(); tries++) {
             Vec3d cand = dNextCands.remove(0);
             dNextTries++;
-            RideNav.Result r = nav.search(end, cand, 14, 9000);
+            RideNav.Result r = nav.search(end, cand, 14, 14000);
             if (r.status() == 0) {
                 dNextGoal = cand;
                 dNextPath = r.nodes();
@@ -6221,6 +6354,40 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             dowseBadCells.add(cellKey(cand.x, cand.z));
         }
+    }
+
+    /** Searching in circles: the route to the next point of the circle is planned while riding to the current one. */
+    private void planNextSearchRoute(MinecraftClient client, ClientPlayerEntity player, Entity mount) {
+        BlockPos endBp = dPath.get(dPath.size() - 1);
+        Vec3d end = new Vec3d(endBp.getX() + 0.5, endBp.getY(), endBp.getZ() + 0.5);
+        int idx = dSearchIdx + 1;
+        double r = 12 + 12 * (idx / 8);
+        double ang = (idx % 8) * Math.PI / 4.0;
+        Vec3d pt = new Vec3d(dSearchCenter.x + Math.cos(ang) * r, end.y, dSearchCenter.z + Math.sin(ang) * r);
+        dNextTries++;
+        RideNav nav = rideNav(client, player, mount);
+        nav.budgetMs = 150;
+        RideNav.Result res = nav.search(end, pt, 8, 9000);
+        if (res.status() == 0) {
+            dNextGoal = pt;
+            dNextPath = res.nodes();
+        }
+    }
+
+    /** Straight on to the route that was planned while riding the last one. */
+    private void takeNextRoute() {
+        dowseGoal = dNextGoal;
+        dPath = dNextPath;
+        dPathIndex = 0;
+        dPlanGoal = dNextGoal;
+        dRouteLocked = true;
+        dNeedReplan = false;
+        dReplanIn = 25;
+        dNextPath = null;
+        dNextGoal = null;
+        dNextCands.clear();
+        dNextTries = 0;
+        autoLog(String.format("DOWSE carrying on to %.0f, %.0f without stopping", dowseGoal.x, dowseGoal.z));
     }
 
     /**
@@ -6238,11 +6405,13 @@ public class RadiantAlertClient implements ClientModInitializer {
         int height = dNavHeight;
         int maxNodes = dBigSearch ? 70000 : relax ? 22000 : 12000;      // a spot behind something needs a big search to find the way round
         RideNav.Result r = nav.search(base, goal, goalRadius, maxNodes);
+        dLastExhausted = nav.exhausted;
         boolean holeSuspect = nav.startNotFound || nav.startSnappedUp;
         for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= 0; m2--) {
             RideNav tighter = new RideNav(client.world, m2, height, dangerZones(client), new HashSet<>(dBlocked));
             tighter.budgetMs = nav.budgetMs;
             r = tighter.search(base, goal, goalRadius, maxNodes);
+            dLastExhausted = tighter.exhausted;
             holeSuspect |= tighter.startNotFound || tighter.startSnappedUp;
             autoLog("DOWSE no route with that much room - tried with " + m2 + " block(s) each side: status " + r.status());
         }
@@ -6284,7 +6453,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         Vec3d base = mount != null ? mount.getPos() : player.getPos();
         double toGoal = Math.hypot(goal.x - base.x, goal.z - base.z);
         if (toGoal < arriveRadius) {
-            if (dNextPath == null) releaseKeys(client);
+            if (dNextPath == null && !lockRoute) releaseKeys(client);       // (on a locked route the next one is picked next tick: no stop)
             dPath = List.of();
             return 1;
         }
@@ -6312,7 +6481,6 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (dReplanIn > 0) dReplanIn--;
             boolean noPath = dPath.isEmpty() || dPathIndex >= dPath.size();
             if (lockRoute && noPath && !dNeedReplan && dPlanGoal != null) {    // the route has run out: that was the point
-                if (dNextPath == null) releaseKeys(client);
                 return 1;
             }
             boolean goalMoved = !lockRoute && (dPlanGoal == null || Math.hypot(goal.x - dPlanGoal.x, goal.z - dPlanGoal.z) > 20);
@@ -6322,8 +6490,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 int status = dowsePlan(client, player, goal, base, mount, goalRadius, !lockRoute);
                 if (status == 1) return 1;
                 if (status == 2) {
-                    dReplanIn = 40;                                     // do not search again at once: that would just stall
-                    if (++dFailedPlans >= 3) {
+                    dReplanIn = dBigSearch ? 4 : 40;                    // (another way of reaching a spot is tried at once; others wait a little)
+                    if (++dFailedPlans >= (dBigSearch ? 1 : 3)) {
                         dFailedPlans = 0;
                         result = 2;
                     }
@@ -6370,10 +6538,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (bestI >= n - 1 && Math.hypot(base.x - (last.getX() + 0.5), base.z - (last.getZ() + 0.5)) < 2.0) {   // end of the route
                 dPath = List.of();
                 dPathIndex = 0;
-                if (lockRoute && !dNeedReplan) {
-                    if (dNextPath == null) releaseKeys(client);
-                    return 1;
-                }
+                if (lockRoute && !dNeedReplan) return 1;
                 havePath = false;
             } else {
                 double rem = crossTrack > 2.5 ? 3.0 : 5.0;
@@ -6548,11 +6713,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         return "warp center" + centerNumber;
     }
 
-    private int dWarpAlt = 0;                         // after being trapped again and again, another centre is tried so it does not land in the same trap
     private final List<Long> dTrapTimes = new ArrayList<>();
 
     private String warpCommandNow() {
-        return "warp center" + (((centerNumber - 1 + dWarpAlt) % 6) + 1);
+        return warpCommand();                             // always the centre that was set
     }
 
     private static Path centerFile() {
@@ -7237,7 +7401,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private boolean startShoulder(MinecraftClient client, boolean manual, String species, boolean normalOnly, boolean returnToWormhole) {
         ClientPlayerEntity player = client.player;
         if (player == null) return false;
-        if (task != Task.IDLE && !(returnToWormhole && task == Task.WORMHOLE)) {
+        if (task != Task.IDLE && !(returnToWormhole && task == Task.WORMHOLE) && !(task == Task.DOWSE && areaZeroMode)) {
             shoulderResult = SR_BUSY;
             if (manual) say(client, "Busy with something else right now.");
             return false;

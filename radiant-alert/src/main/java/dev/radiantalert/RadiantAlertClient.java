@@ -107,9 +107,8 @@ import java.util.stream.Stream;
  * go and deal with them for you.
  *
  *  /radiantalert ultraspace   switch on everything that runs by itself: auto-catch, wormholes, auto-clean, auto-Hoopa and rejoin
- *  /radiantalert areazero     rides Ursaluna around Area Zero hunting dowsing spots (Zygarde Cube in the inventory), plus auto-catch and
- *                             auto-clean; after a catch you stay in the same spot (no home teleport),
- *                             after a clean-up you warp back with /warp center<N>
+ *  /radiantalert areazero     rides Ursaluna around Area Zero hunting dowsing spots (Zygarde Cube in the inventory), plus auto-clean;
+ *                             no radiant / shiny catching; after a clean-up you warp back with /warp center<N>
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
  *  /radiantalert ad <text>    runs /ad <text> now and every 5 minutes, and checks that it shows up in the global chat;
  *                             /radiantalert ad (no text) stops it, or starts the remembered ad again
@@ -657,10 +656,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                     MinecraftClient c = MinecraftClient.getInstance();
                     resetAllFeatures(c, "Switching to Area Zero.");   // whatever was running (e.g. Ultra Space mode) is stopped first
                     areaZeroMode = true;
-                    autoCatchEnabled = true;
+                    autoCatchEnabled = false;                          // no radiant / shiny catching in Area Zero
                     autoCleanEnabled = true;
-                    say(c, "Area Zero mode ON (everything else is off). After a catch I stay where I am; "
-                        + "after a clean-up I warp back with /" + warpCommand() + ". Stop with /radiantalert stop.");
+                    say(c, "Area Zero mode ON (everything else is off, no catching). "
+                        + "After a clean-up I warp back with /" + warpCommand() + ". Stop with /radiantalert stop.");
                     return 1;
                 }))
                 .then(ClientCommandManager.literal("ultraspace").executes(ctx -> {
@@ -861,7 +860,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
 
             // a wild Paradox Pokémon: right-click with the Alakazam spoon if one is in a hand (once per Pokémon)
-            boolean catchTarget = pokemon.getShiny() || hasAspect(pokemon, "radiant");
+            boolean catchTarget = autoCatchEnabled && (pokemon.getShiny() || hasAspect(pokemon, "radiant"));   // (not catching: nothing is a target)
             if ((areaZeroMode || autoCatchEnabled) && !catchTarget && isAlphaOrParadox(e) && dangerSeen.add(e.getUuid())) {
                 dangerMons.put(e.getUuid(), e);                              // a danger to the rider: it is kept away from
                 autoLog("DANGER a wild " + pokemon.getSpecies().getName() + " (" + (PARADOX_SPECIES.contains(normalizedName(pokemon)) ? "Paradox" : "Alpha")
@@ -3408,7 +3407,7 @@ public class RadiantAlertClient implements ClientModInitializer {
      * feature is switched on, so a battle you start yourself with everything off is left alone.
      */
     private void idleBattleWatch(MinecraftClient client) {
-        if (!(autoCatchEnabled || autoWormholeEnabled || autoCleanEnabled || autoHoopaEnabled)) return;
+        if (!(autoCatchEnabled || autoWormholeEnabled || autoCleanEnabled || autoHoopaEnabled || areaZeroMode)) return;
         if (client.player == null || client.world == null) return;
         Screen screen = client.currentScreen;
         if (screen != null) {
@@ -4802,6 +4801,9 @@ public class RadiantAlertClient implements ClientModInitializer {
         volatile boolean acked = true;
         volatile int generation = 0;
         volatile String botName = "";
+        volatile boolean ready = false;
+        int msgCount = 0, lostCount = 0;
+        private CompletableFuture<?> sendChain = CompletableFuture.completedFuture(null);   // one send at a time (the socket allows no more)
         ScheduledFuture<?> heartbeat;
 
         DiscordBot(String token, boolean fromFile) {
@@ -4872,10 +4874,21 @@ public class RadiantAlertClient implements ClientModInitializer {
             final int gen = ++generation;
             lastSeq = null;
             acked = true;
+            ready = false;
+            msgCount = 0;
+            autoLog("DISCORD connecting to the gateway");
             http.newWebSocketBuilder().buildAsync(URI.create(DISCORD_GATEWAY), new Listener(gen)).whenComplete((w, err) -> {
                 if (err != null) closed(gen, -1, String.valueOf(err));
                 else ws = w;
             });
+            if (!sched.isShutdown()) {
+                sched.schedule(() -> {                                   // connected but never logged in: say so and try again
+                    if (!stopped && gen == generation && !ready) {
+                        discordNotice("Discord's gateway did not log the bot in within 25 s. Details are in radiantalert-auto.txt - trying again.");
+                        reconnectSoon("no READY after 25 s");
+                    }
+                }, 25, TimeUnit.SECONDS);
+            }
         }
 
         private void reconnectSoon(String why) {
@@ -4903,13 +4916,24 @@ public class RadiantAlertClient implements ClientModInitializer {
             } else if (code == 4010 || code == 4011 || code == 4012) {
                 fatal("Discord closed the connection (" + code + ": " + reason + "). The bot cannot start like this.");
             } else {
+                autoLog("DISCORD gateway closed: " + code + " " + reason);
+                if (lostCount++ % 5 == 0) {
+                    discordNotice("Lost the connection to Discord's gateway (" + code + " " + reason + ") - trying again. Details are in radiantalert-auto.txt.");
+                }
                 reconnectSoon(code + " " + reason);
             }
         }
 
-        private void sendGateway(JsonObject o) {
+        private synchronized void sendGateway(JsonObject o) {
             WebSocket w = ws;
-            if (w != null) w.sendText(o.toString(), true);
+            if (w == null) {
+                autoLog("DISCORD could not send: no socket yet");
+                return;
+            }
+            String text = o.toString();
+            sendChain = sendChain.handle((a, b) -> null).thenCompose(v -> w.sendText(text, true)).whenComplete((r, e) -> {
+                if (e != null) autoLog("DISCORD send failed: " + e);
+            });
         }
 
         private void sendHeartbeat() {
@@ -4946,6 +4970,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             JsonObject o = JsonParser.parseString(message).getAsJsonObject();
             if (o.has("s") && !o.get("s").isJsonNull()) lastSeq = o.get("s").getAsInt();
             int op = o.get("op").getAsInt();
+            if (msgCount++ < 8) autoLog("DISCORD gateway op " + op + (o.has("t") && !o.get("t").isJsonNull() ? " " + o.get("t").getAsString() : ""));
             switch (op) {
                 case 10 -> {                                           // hello: start the heartbeat, say who we are
                     long interval = o.getAsJsonObject("d").get("heartbeat_interval").getAsLong();
@@ -4966,6 +4991,8 @@ public class RadiantAlertClient implements ClientModInitializer {
             String t = o.has("t") && !o.get("t").isJsonNull() ? o.get("t").getAsString() : "";
             JsonObject d = o.has("d") && o.get("d").isJsonObject() ? o.getAsJsonObject("d") : new JsonObject();
             if (t.equals("READY")) {
+                ready = true;
+                lostCount = 0;
                 if (d.has("user") && d.get("user").isJsonObject()) botName = userName(d.getAsJsonObject("user"));
                 discordNotice("Logged in as " + botName + ". It answers balcheck [name] and baltop.");
             } else if (t.equals("MESSAGE_CREATE")) {
@@ -5090,6 +5117,8 @@ public class RadiantAlertClient implements ClientModInitializer {
 
             @Override
             public void onOpen(WebSocket w) {
+                ws = w;                                                  // before anything arrives: Discord's hello can come at once
+                autoLog("DISCORD gateway open");
                 w.request(1);
             }
 
@@ -5799,7 +5828,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private void dowseTick(MinecraftClient client, ClientPlayerEntity player) {
-        if (!areaZeroMode || !autoCatchEnabled) { stopDowse(client, "Area Zero mode is off."); return; }
+        if (!areaZeroMode) { stopDowse(client, "Area Zero mode is off."); return; }
         if (!inAreaZero(client)) {
             if (!dowseOutsideWarned) {
                 dowseOutsideWarned = true;
@@ -6878,7 +6907,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
         // Area Zero: ride Ursaluna with the Zygarde Cube in hand and hunt dowsing spots whenever nothing else is going on
-        if (areaZeroMode && autoCatchEnabled && task == Task.IDLE && inAreaZero(client) && dowseCubeOk(client)) startDowse(client);
+        if (areaZeroMode && task == Task.IDLE && inAreaZero(client) && dowseCubeOk(client)) startDowse(client);
     }
 
     // ============================== Party ==============================

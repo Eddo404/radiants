@@ -111,7 +111,8 @@ import java.util.stream.Stream;
  * go and deal with them for you.
  *
  *  /radiantalert ultraspace   switch on everything that runs by itself: auto-catch, wormholes, auto-clean, auto-Hoopa and rejoin
- *  /radiantalert areazero     rides Ursaluna around Area Zero hunting dowsing spots (Zygarde Cube in the inventory), plus auto-clean;
+ *  /radiantalert areazero [go|still]  (with nothing after it: whatever it did last) rides Ursaluna in Area Zero (Zygarde Cube in the inventory), plus auto-clean; go (the default) rides
+ *                             around until it finds a dowsing spot, still sits still until one shows up; both run to it and wait there;
  *                             no radiant / shiny catching; after a clean-up you warp back with /warp center<N>
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
  *  /radiantalert ad <text>    runs /ad <text> now and every 5 minutes, and checks that it shows up in the global chat;
@@ -494,6 +495,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     private long pendingRecallAtMs = 0, pendingHomeAtMs = 0;
     private boolean autoRejoinEnabled = false;
     private volatile boolean areaZeroMode = false;
+    private String areaZeroLast = "go";                // what /radiantalert areazero did last (kept in a file): the bare command does the same again
+    private volatile boolean areaZeroStill = false;      // /radiantalert areazero still: sit still until a dowsing spot shows up, then run to it
     // /radiantalert ad <text>: sends /ad <text> every 5 minutes and checks that it shows up in the chat
     private volatile boolean adEnabled = false, adWatching = false;
     private String adText = "", adKey = "";
@@ -584,6 +587,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     public void onInitializeClient() {
         loadHomeName();
         loadCenterNumber();
+        loadAreaZeroLast();
         loadAdFile();
         loadDiscordFile();
 
@@ -666,17 +670,19 @@ public class RadiantAlertClient implements ClientModInitializer {
                         setCenterNumber(MinecraftClient.getInstance(), IntegerArgumentType.getInteger(ctx, "number"));
                         return 1;
                     })))
-                .then(ClientCommandManager.literal("areazero").executes(ctx -> {
-                    // catching only, and after a catch stay exactly where you are
-                    MinecraftClient c = MinecraftClient.getInstance();
-                    resetAllFeatures(c, "Switching to Area Zero.");   // whatever was running (e.g. Ultra Space mode) is stopped first
-                    areaZeroMode = true;
-                    autoCatchEnabled = false;                          // no radiant / shiny catching in Area Zero
-                    autoCleanEnabled = true;
-                    say(c, "Area Zero mode ON (everything else is off, no catching). "
-                        + "After a clean-up I warp back with /" + warpCommand() + ". Stop with /radiantalert stop.");
-                    return 1;
-                }))
+                .then(ClientCommandManager.literal("areazero")
+                    .executes(ctx -> {
+                        startAreaZero(MinecraftClient.getInstance(), "still".equals(areaZeroLast));   // whatever it did last
+                        return 1;
+                    })
+                    .then(ClientCommandManager.literal("go").executes(ctx -> {
+                        startAreaZero(MinecraftClient.getInstance(), false);
+                        return 1;
+                    }))
+                    .then(ClientCommandManager.literal("still").executes(ctx -> {
+                        startAreaZero(MinecraftClient.getInstance(), true);
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("ultraspace").executes(ctx -> {
                     // everything for the Ultra Space area in one go
                     MinecraftClient c = MinecraftClient.getInstance();
@@ -716,7 +722,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     MinecraftClient c = MinecraftClient.getInstance();
                     say(c, "auto-catch: " + autoCatchEnabled + " | auto-wormhole: " + autoWormholeEnabled
                         + " | auto-clean: " + autoCleanEnabled + " | auto-hoopa: " + autoHoopaEnabled
-                        + " | wondertrade: " + wtEnabled + " | scan: " + scanning + " | auto-rejoin: " + autoRejoinEnabled + " | area zero: " + areaZeroMode + " (/" + warpCommand() + ")"
+                        + " | wondertrade: " + wtEnabled + " | scan: " + scanning + " | auto-rejoin: " + autoRejoinEnabled + " | area zero: " + areaZeroMode + (areaZeroMode ? (areaZeroStill ? " still" : " go") : "") + " (/" + warpCommand() + ")"
                         + " | task: " + task + (task == Task.WORMHOLE ? " (" + wStage + ")" : "")
                         + " | home: /" + homeCommand() + " | server: " + lastServerName);
                     return 1;
@@ -3647,8 +3653,46 @@ public class RadiantAlertClient implements ClientModInitializer {
      * /radiantalert stop uses it, and so do areazero and ultraspace before they switch on their own set - so
      * running one while the other is active replaces it completely.
      */
+    private static Path areaZeroLastFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("radiantalert-areazero.txt");
+    }
+
+    private void saveAreaZeroLast() {
+        try {
+            Files.writeString(areaZeroLastFile(), areaZeroLast + "\n");
+        } catch (IOException e) {
+            LOG.warn("RadiantAlert: could not save the Area Zero mode", e);
+        }
+    }
+
+    private void loadAreaZeroLast() {
+        try {
+            Path f = areaZeroLastFile();
+            if (!Files.exists(f)) return;
+            List<String> lines = Files.readAllLines(f);
+            if (!lines.isEmpty() && lines.get(0).trim().equalsIgnoreCase("still")) areaZeroLast = "still";
+        } catch (Throwable t) {
+            LOG.warn("RadiantAlert: could not read the saved Area Zero mode", t);
+        }
+    }
+
+    /** /radiantalert areazero [go|still]: go rides around looking for dowsing spots, still sits still until one shows up; both run to it. */
+    private void startAreaZero(MinecraftClient c, boolean still) {
+        resetAllFeatures(c, "Switching to Area Zero.");        // whatever was running (e.g. Ultra Space mode) is stopped first
+        areaZeroMode = true;
+        areaZeroStill = still;
+        areaZeroLast = still ? "still" : "go";
+        saveAreaZeroLast();
+        autoCatchEnabled = false;                              // no radiant / shiny catching in Area Zero
+        autoCleanEnabled = true;
+        say(c, "Area Zero mode ON (" + (still ? "still: I sit still until a dowsing spot shows up, then run to it"
+            : "go: I ride around until I find a dowsing spot, then run to it") + "; everything else is off, no catching). "
+            + "After a clean-up I warp back with /" + warpCommand() + ". Stop with /radiantalert stop.");
+    }
+
     private void resetAllFeatures(MinecraftClient c, String why) {
         areaZeroMode = false;
+        areaZeroStill = false;
         autoCatchEnabled = false;
         autoWormholeEnabled = false;
         autoCleanEnabled = false;
@@ -6331,7 +6375,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         if (now - dLongStart >= 40000) {
             double moved = Math.hypot(base.x - dLongPos.x, base.z - dLongPos.z);
-            boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode);
+            boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode) || "still".equals(dMode);
             dLongPos = base;
             dLongStart = now;
             if (moved < 20 && !waiting) {
@@ -6413,6 +6457,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         else if (barOn && now < dSearchUntil && dSearchCenter != null) mode = "search";
         else if (barOn && est != null) mode = "bar";
         else if (barOn) mode = "probe";
+        else if (areaZeroStill) mode = "still";                    // nothing to go for: sit still
         else if (now < dReturnUntil && dReturnTo != null) mode = "return";
         else mode = "wander";
         boolean modeChanged = !mode.equals(dMode);
@@ -6434,6 +6479,14 @@ public class RadiantAlertClient implements ClientModInitializer {
             dLegFailRounds = 0;
             dowseTrackStart = now;
             dowseSpotWaitSince = 0;
+        }
+
+        if ("still".equals(mode)) {                                // sitting still, on Ursaluna: a bar or a spot showing up changes the mode
+            releaseKeys(client);
+            dowseTrackStart = now;
+            dNoRouteSince = 0;
+            dowseSpotWaitSince = 0;
+            return;
         }
 
         dAcceptPartial = true;

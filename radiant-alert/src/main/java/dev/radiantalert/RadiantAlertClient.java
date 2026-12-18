@@ -29,6 +29,10 @@ import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
 import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.item.Item;
+import net.minecraft.item.tooltip.TooltipType;
+import net.minecraft.screen.slot.Slot;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ClientPlayerEntity;
@@ -112,6 +116,8 @@ import java.util.stream.Stream;
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
  *  /radiantalert ad <text>    runs /ad <text> now and every 5 minutes, and checks that it shows up in the global chat;
  *                             /radiantalert ad (no text) stops it, or starts the remembered ad again
+ *  /radiantalert wt           wonder trades one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes; again to stop;
+ *                             /radiantalert wt test tries the whole thing once but does NOT click the tick
  *  /radiantalert discord <token>  starts the Discord bot (balcheck [name], baltop) and remembers the token;
  *                             /radiantalert discord starts it with the remembered token, ... stop stops it
  *  /radiantalert scan         Area Zero dowsing: shows the bar as warmer / colder and points at the actual spawn spot (the
@@ -619,6 +625,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         : "Auto-rejoin OFF.");
                     return 1;
                 }))
+                .then(ClientCommandManager.literal("wt")
+                    .executes(ctx -> {
+                        wtToggle(MinecraftClient.getInstance());
+                        return 1;
+                    })
+                    .then(ClientCommandManager.literal("test").executes(ctx -> {
+                        wtStartTest(MinecraftClient.getInstance());
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("discord")
                     .executes(ctx -> {
                         discordCommand(MinecraftClient.getInstance(), null);
@@ -679,6 +694,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 .then(ClientCommandManager.literal("stop").executes(ctx -> {
                     MinecraftClient c = MinecraftClient.getInstance();
                     resetAllFeatures(c, "Stopped.");
+                    wtEnabled = false;
+                    wtCancel(c);
                     adEnabled = false;
                     adWatching = false;
                     if (!adText.isEmpty()) saveAdFile();
@@ -699,7 +716,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     MinecraftClient c = MinecraftClient.getInstance();
                     say(c, "auto-catch: " + autoCatchEnabled + " | auto-wormhole: " + autoWormholeEnabled
                         + " | auto-clean: " + autoCleanEnabled + " | auto-hoopa: " + autoHoopaEnabled
-                        + " | scan: " + scanning + " | auto-rejoin: " + autoRejoinEnabled + " | area zero: " + areaZeroMode + " (/" + warpCommand() + ")"
+                        + " | wondertrade: " + wtEnabled + " | scan: " + scanning + " | auto-rejoin: " + autoRejoinEnabled + " | area zero: " + areaZeroMode + " (/" + warpCommand() + ")"
                         + " | task: " + task + (task == Task.WORMHOLE ? " (" + wStage + ")" : "")
                         + " | home: /" + homeCommand() + " | server: " + lastServerName);
                     return 1;
@@ -742,6 +759,7 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         adTick(client);
         discordTick(client);
+        wtTick(client);
         if (scanning || areaZeroMode) scanTick(client);
 
         if (pendingWormhole != null) {
@@ -899,7 +917,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private boolean canStartTask() {
-        return (task == Task.IDLE || task == Task.DOWSE) && System.currentTimeMillis() >= homeCooldownUntil;
+        return (task == Task.IDLE || task == Task.DOWSE) && System.currentTimeMillis() >= homeCooldownUntil && wtStage == 0;
     }
 
     /** Start of every tick: drives whatever the bot is currently doing. */
@@ -4594,6 +4612,386 @@ public class RadiantAlertClient implements ClientModInitializer {
         double target = MathHelper.clamp(14.0 * diff, -20.0, 20.0);
         dSideBias = dSideBias * 0.85 + target * 0.15;                                  // smoothed, so it never flicks left and right
         return (float) dSideBias;
+    }
+
+    // ============================== Wonder trade ==============================
+    //
+    // /radiantalert wt: every 7.5 minutes it looks at the party, picks a Pokémon that is not shiny, radiant, legendary, mythical (nor an
+    // Ultra Beast, a Paradox or the Ursaluna the hunt rides), sends /wt, clicks that Pokémon's button (a piece of paper: found by the
+    // Pokémon's name in its tooltip / properties, or by position), and then clicks the tick on the next page.
+    // /radiantalert wt test does everything except clicking the tick. Everything it sees is written to radiantalert-auto.txt ("WT ...").
+    // Optional radiantalert-wt.txt in the config folder:  slots=10,11,12,19,20,21  (the container slot numbers of the six buttons) and
+    // tick=31 (the slot number of the tick), if the automatic search ever picks wrongly.
+
+    private static final long WT_INTERVAL_MS = 450_000L;       // 7.5 minutes
+    private volatile boolean wtEnabled = false;
+    private volatile boolean wtTestRequested = false;
+    private boolean wtTest = false;
+    private int wtStage = 0;                                   // 0 nothing, 1 waiting for the menu, 2 waiting for the confirm page, 3 tick clicked
+    private long wtNextAt = 0, wtStageAt = 0, wtOpenedAt = 0, wtRetryAt = 0;
+    private int wtParty = -1, wtOccurrence = 0;
+    private String wtSpecies = "", wtHow = "", wtSig1 = "";
+    private UUID wtUuid = null;
+    private boolean wtNameMatched = false;
+
+    private void wtToggle(MinecraftClient client) {
+        wtEnabled = !wtEnabled;
+        if (wtEnabled) {
+            wtNextAt = 0;
+            wtRetryAt = 0;
+            say(client, "Wonder trade ON: one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes, the first one now. "
+                + "Run it again to stop, or /radiantalert wt test to try it without clicking the tick.");
+        } else {
+            wtCancel(client);
+            say(client, "Wonder trade OFF.");
+        }
+    }
+
+    private void wtStartTest(MinecraftClient client) {
+        wtTestRequested = true;
+        say(client, "Wonder trade TEST: I'll send /wt, click a Pokémon's button and find the tick - but NOT click the tick.");
+    }
+
+    private void wtCancel(MinecraftClient client) {
+        if (wtStage != 0 && client.player != null && client.currentScreen instanceof HandledScreen<?>) client.player.closeHandledScreen();
+        wtStage = 0;
+        wtTestRequested = false;
+    }
+
+    private void wtAbort(MinecraftClient client, String why) {
+        autoLog("WT stopped: " + why);
+        if (client.player != null && client.currentScreen instanceof HandledScreen<?>) client.player.closeHandledScreen();
+        wtStage = 0;
+        wtRetryAt = System.currentTimeMillis() + 120000;       // try again in 2 minutes
+        say(client, "Wonder trade" + (wtTest ? " test" : "") + ": " + why + " (details in radiantalert-auto.txt)");
+    }
+
+    private boolean inCobblemonBattle() {
+        try {
+            Class<?> c = Class.forName("com.cobblemon.mod.common.client.CobblemonClient");
+            Object inst = c.getField("INSTANCE").get(null);
+            return c.getMethod("getBattle").invoke(inst) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** The labels of a Pokémon (legendary, mythical, ...); null if they cannot be read. */
+    private static Set<String> pokemonLabels(Pokemon p) {
+        Set<String> out = new HashSet<>();
+        boolean known = false;
+        for (String getter : new String[]{"getForm", "getSpecies"}) {
+            try {
+                Object holder = Pokemon.class.getMethod(getter).invoke(p);
+                Object labels = holder.getClass().getMethod("getLabels").invoke(holder);
+                if (labels instanceof Iterable<?> it) {
+                    known = true;
+                    for (Object o : it) out.add(String.valueOf(o).toLowerCase(Locale.ROOT));
+                }
+            } catch (Throwable ignored) {
+                // try the next one
+            }
+        }
+        for (String m : new String[]{"isLegendary", "isMythical", "isUltraBeast"}) {
+            try {
+                Object r = Pokemon.class.getMethod(m).invoke(p);
+                known = true;
+                if (Boolean.TRUE.equals(r)) out.add(m.substring(2).toLowerCase(Locale.ROOT));
+            } catch (Throwable ignored) {
+                // not there in this version
+            }
+        }
+        return known ? out : null;
+    }
+
+    /** null if this Pokémon may be wonder traded, otherwise why not. */
+    private String wtReason(Pokemon p) {
+        try {
+            if (p.getShiny()) return "shiny";
+            if (hasAspect(p, "radiant")) return "radiant";
+            if (p.getSpecies().getName().toLowerCase(Locale.ROOT).contains(RIDE_SPECIES)) return "needed for riding";
+            Set<String> labels = pokemonLabels(p);
+            if (labels == null) return "its legendary / mythical labels could not be read";
+            for (String l : labels) {
+                if (l.contains("legendary")) return "legendary";
+                if (l.contains("mythical")) return "mythical";
+                if (l.contains("ultra")) return "ultra beast";
+                if (l.contains("paradox")) return "paradox";
+            }
+            return null;
+        } catch (Throwable t) {
+            return "could not be checked";
+        }
+    }
+
+    private List<Slot> wtSlots(HandledScreen<?> hs, ClientPlayerEntity player) {
+        List<Slot> out = new ArrayList<>();
+        for (Slot sl : hs.getScreenHandler().slots) {
+            if (sl.inventory == player.getInventory()) continue;          // only the menu, not your own inventory
+            if (!sl.getStack().isEmpty()) out.add(sl);
+        }
+        out.sort(java.util.Comparator.comparingInt((Slot a) -> a.y).thenComparingInt(a -> a.x));
+        return out;
+    }
+
+    /** Everything readable about an item: its tooltip (name and lore), its custom data ("properties") and custom model data. */
+    private String wtText(ItemStack st, MinecraftClient c) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (Text t : st.getTooltip(Item.TooltipContext.DEFAULT, c.player, TooltipType.BASIC)) sb.append(t.getString()).append(" | ");
+        } catch (Throwable e) {
+            sb.append(st.getName().getString()).append(" | ");
+        }
+        try {
+            sb.append(" data=").append(st.get(DataComponentTypes.CUSTOM_DATA));
+            sb.append(" model=").append(st.get(DataComponentTypes.CUSTOM_MODEL_DATA));
+        } catch (Throwable ignored) {
+            // no such component
+        }
+        return sb.toString();
+    }
+
+    private void wtDump(String label, HandledScreen<?> hs, List<Slot> slots, MinecraftClient c) {
+        autoLog("WT " + label + ": screen=" + hs.getClass().getSimpleName() + " title=\"" + hs.getTitle().getString()
+            + "\" syncId=" + hs.getScreenHandler().syncId + " items=" + slots.size());
+        int n = 0;
+        for (Slot sl : slots) {
+            if (n++ >= 70) break;
+            String t = wtText(sl.getStack(), c).replace('\n', ' ');
+            if (t.length() > 260) t = t.substring(0, 260) + "...";
+            autoLog("WT   slot " + hs.getScreenHandler().slots.indexOf(sl) + " (x=" + sl.x + ", y=" + sl.y + ") " + itemIdOf(sl.getStack()) + " x" + sl.getStack().getCount() + " : " + t);
+        }
+    }
+
+    private String wtSignature(List<Slot> slots, HandledScreen<?> hs, MinecraftClient c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(hs.getScreenHandler().syncId).append(';');
+        for (Slot sl : slots) sb.append(hs.getScreenHandler().slots.indexOf(sl)).append(':').append(wtText(sl.getStack(), c).hashCode()).append(',');
+        return sb.toString();
+    }
+
+    private int[] wtOverride(String key) {
+        try {
+            Path f = FabricLoader.getInstance().getConfigDir().resolve("radiantalert-wt.txt");
+            if (!Files.exists(f)) return null;
+            for (String line : Files.readAllLines(f)) {
+                String l = line.trim();
+                if (!l.toLowerCase(Locale.ROOT).startsWith(key + "=")) continue;
+                String[] parts = l.substring(key.length() + 1).split(",");
+                int[] out = new int[parts.length];
+                for (int i = 0; i < parts.length; i++) out[i] = Integer.parseInt(parts[i].trim());
+                return out;
+            }
+        } catch (Throwable t) {
+            autoLog("WT could not read radiantalert-wt.txt: " + t);
+        }
+        return null;
+    }
+
+    /** The button of the chosen Pokémon: set in radiantalert-wt.txt, else the paper whose tooltip names the species, else by position. */
+    private Slot wtFindButton(HandledScreen<?> hs, List<Slot> slots, MinecraftClient c) {
+        wtNameMatched = false;
+        int[] fixed = wtOverride("slots");
+        if (fixed != null && wtParty < fixed.length) {
+            for (Slot sl : slots) {
+                if (hs.getScreenHandler().slots.indexOf(sl) == fixed[wtParty]) {
+                    wtHow = "radiantalert-wt.txt";
+                    return sl;
+                }
+            }
+        }
+        String sp = wtSpecies.toLowerCase(Locale.ROOT);
+        List<Slot> named = new ArrayList<>();
+        for (Slot sl : slots) {
+            if (wtText(sl.getStack(), c).toLowerCase(Locale.ROOT).contains(sp)) named.add(sl);
+        }
+        if (named.size() > wtOccurrence) {                           // (the second Ralts of the party is the second paper that names Ralts)
+            wtNameMatched = true;
+            wtHow = "by its name";
+            return named.get(wtOccurrence);
+        }
+        List<Slot> papers = new ArrayList<>();
+        for (Slot sl : slots) {
+            if (itemIdOf(sl.getStack()).toString().endsWith("paper")) papers.add(sl);
+        }
+        if (papers.size() > wtParty) {
+            wtHow = "by position (no paper names " + wtSpecies + ")";
+            return papers.get(wtParty);
+        }
+        return null;
+    }
+
+    /** The tick on the confirm page: set in radiantalert-wt.txt, else the one clear "confirm / tick / green" item that is not a cancel / cross. */
+    private Slot wtFindTick(HandledScreen<?> hs, List<Slot> slots, MinecraftClient c) {
+        int[] fixed = wtOverride("tick");
+        if (fixed != null && fixed.length > 0) {
+            for (Slot sl : slots) {
+                if (hs.getScreenHandler().slots.indexOf(sl) == fixed[0]) return sl;
+            }
+        }
+        String[] good = {"confirm", "accept", "✔", "✓", "✅", "tick", "check", "yes", "proceed", "agree", "lime", "green", "emerald"};
+        String[] bad = {"cancel", "cross", "✘", "✗", "✖", "❌", "deny", "decline", "back", "close", "exit", "red"};
+        Slot best = null;
+        int bestScore = 0;
+        boolean tie = false;
+        for (Slot sl : slots) {
+            String t = (wtText(sl.getStack(), c) + " " + itemIdOf(sl.getStack())).toLowerCase(Locale.ROOT);
+            int score = 0;
+            for (String w : good) if (t.contains(w)) score += 2;
+            for (String w : bad) if (t.contains(w)) score -= 3;
+            if (score > bestScore) {
+                best = sl;
+                bestScore = score;
+                tie = false;
+            } else if (score == bestScore && score > 0) {
+                tie = true;
+            }
+        }
+        return tie ? null : best;
+    }
+
+    private void wtTick(MinecraftClient client) {
+        ClientPlayerEntity player = client.player;
+        if (player == null || client.world == null) return;
+        long now = System.currentTimeMillis();
+
+        if (wtStage == 0) {
+            boolean due = wtEnabled && now >= wtNextAt && now >= wtRetryAt;
+            if (!due && !wtTestRequested) return;
+            if (client.currentScreen != null || !player.isAlive() || inCobblemonBattle()) return;      // wait for a quiet moment
+            if (!(task == Task.IDLE || task == Task.DOWSE) || now < homeCooldownUntil) return;
+            wtTest = wtTestRequested;
+            wtTestRequested = false;
+
+            List<Pokemon> party;
+            try {
+                party = readParty();
+            } catch (Throwable t) {
+                party = List.of();
+            }
+            int idx = -1;
+            StringBuilder skipped = new StringBuilder();
+            if (party.size() > 1) {
+                for (int i = 0; i < party.size(); i++) {
+                    Pokemon p = party.get(i);
+                    if (p == null) continue;
+                    String why = wtReason(p);
+                    if (why == null) {
+                        idx = i;
+                        break;
+                    }
+                    skipped.append(" slot ").append(i + 1).append(' ').append(p.getSpecies().getName()).append(" (").append(why).append(");");
+                }
+            }
+            boolean testOnly = false;
+            if (idx < 0 && wtTest && !party.isEmpty() && party.get(0) != null) {                     // a test still needs a button to click
+                idx = 0;
+                testOnly = true;
+            }
+            if (idx < 0) {
+                autoLog("WT nothing to trade: " + (party.size() <= 1 ? "one Pokémon or none in the party" : "none is allowed:" + skipped));
+                if (wtEnabled) wtNextAt = now + WT_INTERVAL_MS;
+                say(client, "Wonder trade: nothing to trade right now - " + (party.size() <= 1 ? "you need at least two Pokémon in the party."
+                    : "none of your Pokémon is allowed to go (" + skipped.toString().trim() + ")"));
+                return;
+            }
+            Pokemon chosen = party.get(idx);
+            wtParty = idx;
+            wtSpecies = chosen.getSpecies().getName();
+            wtUuid = chosen.getUuid();
+            wtOccurrence = 0;
+            for (int i = 0; i < idx; i++) {
+                if (party.get(i) != null && party.get(i).getSpecies().getName().equalsIgnoreCase(wtSpecies)) wtOccurrence++;
+            }
+            autoLog("WT start" + (wtTest ? " (TEST: the tick will not be clicked)" : "") + ": party slot " + (idx + 1) + " " + wtSpecies
+                + (testOnly ? " (not allowed to be traded for real)" : ""));
+            if (task == Task.DOWSE) stopDowse(client, "");
+            releaseKeys(client);
+            player.networkHandler.sendChatCommand("wt");
+            wtStage = 1;
+            wtStageAt = now;
+            wtOpenedAt = 0;
+            return;
+        }
+
+        if (wtStage == 1) {                                        // waiting for the menu, then click the Pokémon's button
+            if (now - wtStageAt > 10000) { wtAbort(client, "the /wt menu did not open"); return; }
+            if (!(client.currentScreen instanceof HandledScreen<?> hs)) return;
+            if (wtOpenedAt == 0) wtOpenedAt = now;
+            if (now - wtOpenedAt < 700) return;                    // let the items arrive
+            List<Slot> slots = wtSlots(hs, player);
+            wtDump("page 1", hs, slots, client);
+            Slot button = wtFindButton(hs, slots, client);
+            if (button == null) { wtAbort(client, "could not find the button of your " + wtSpecies + " (party slot " + (wtParty + 1) + ")"); return; }
+            int id = hs.getScreenHandler().slots.indexOf(button);
+            autoLog("WT clicking the button of " + wtSpecies + ": slot " + id + " " + wtHow);
+            wtSig1 = wtSignature(slots, hs, client);
+            client.interactionManager.clickSlot(hs.getScreenHandler().syncId, id, 0, SlotActionType.PICKUP, player);
+            wtStage = 2;
+            wtStageAt = now;
+            return;
+        }
+
+        if (wtStage == 2) {                                        // the confirm page: find the tick (and click it, unless it is a test)
+            if (now - wtStageAt > 6000) { wtAbort(client, "the page did not change after clicking the Pokémon"); return; }
+            if (!(client.currentScreen instanceof HandledScreen<?> hs)) {
+                if (now - wtStageAt > 1500) wtAbort(client, "the menu closed after clicking the Pokémon");
+                return;
+            }
+            List<Slot> slots = wtSlots(hs, player);
+            if (wtSignature(slots, hs, client).equals(wtSig1)) return;           // still the first page
+            if (wtOpenedAt != -1) {
+                wtOpenedAt = -1;
+                wtStageAt = now - 4500;                            // give the page 1.5 s to settle (the 6 s limit above still applies)
+                return;
+            }
+            if (now - wtStageAt < 5500) return;
+            wtDump("page 2", hs, slots, client);
+            Slot tick = wtFindTick(hs, slots, client);
+            boolean verified = wtNameMatched;
+            if (!verified) {
+                for (Slot sl : slots) {
+                    if (wtText(sl.getStack(), client).toLowerCase(Locale.ROOT).contains(wtSpecies.toLowerCase(Locale.ROOT))) verified = true;
+                }
+            }
+            String tickText = tick == null ? "?" : wtText(tick.getStack(), client).split("\\|")[0].trim();
+            int tickId = tick == null ? -1 : hs.getScreenHandler().slots.indexOf(tick);
+            if (wtTest) {
+                say(client, "Wonder trade TEST done: " + wtSpecies + "'s button was found " + wtHow + "; the tick is "
+                    + (tick == null ? "NOT clear (see the WT lines in radiantalert-auto.txt)" : "slot " + tickId + " \"" + tickText + "\"")
+                    + "; the right Pokémon is " + (verified ? "confirmed" : "NOT confirmed (its name is not on either page)") + ". Nothing was traded.");
+                autoLog("WT test finished: tick=" + tickId + " verified=" + verified);
+                if (client.player != null) client.player.closeHandledScreen();
+                wtStage = 0;
+                return;
+            }
+            if (tick == null) { wtAbort(client, "could not tell which button is the tick"); return; }
+            if (!verified) { wtAbort(client, "could not confirm that the selected Pokémon is your " + wtSpecies + " - not clicking the tick"); return; }
+            autoLog("WT clicking the tick: slot " + tickId + " \"" + tickText + "\"");
+            client.interactionManager.clickSlot(hs.getScreenHandler().syncId, tickId, 0, SlotActionType.PICKUP, player);
+            wtStage = 3;
+            wtStageAt = now;
+            return;
+        }
+
+        if (wtStage == 3) {                                        // after the tick: close the menu, then see what happened
+            if (now - wtStageAt > 1500 && client.currentScreen instanceof HandledScreen<?>) player.closeHandledScreen();
+            if (now - wtStageAt < 4000) return;
+            String result;
+            try {
+                List<Pokemon> party = readParty();
+                Pokemon cur = party.size() > wtParty ? party.get(wtParty) : null;
+                boolean changed = cur == null || !cur.getUuid().equals(wtUuid);
+                result = changed ? "Wonder traded your " + wtSpecies + (cur != null ? " - you got a " + cur.getSpecies().getName() + "." : ".")
+                    : "Clicked the tick, but party slot " + (wtParty + 1) + " still holds your " + wtSpecies + " - the trade may take a moment or was refused.";
+            } catch (Throwable t) {
+                result = "Clicked the tick for your " + wtSpecies + ".";
+            }
+            autoLog("WT " + result);
+            say(client, result);
+            wtNextAt = now + WT_INTERVAL_MS;
+            wtStage = 0;
+        }
     }
 
     // ============================== Ad: remembered in a file ==============================

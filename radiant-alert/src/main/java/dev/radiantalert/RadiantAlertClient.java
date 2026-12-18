@@ -5361,7 +5361,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     private Vec3d dowseGoal = null;                      // where it is wandering to
     private long dowseGoalAt = 0, dowseRideRetryAt = 0, dowseTrackStart = 0, dowseLastFound = 0, dowseForceUntil = 0, dowseSpotWaitSince = 0;
     private boolean dowseRideDisabled = false, dowseCubeWarned = false, dowseOutsideWarned = false;
-    private int dowseRideNoSpecies = 0, dCubeMissing = 0;
+    private int dowseRideNoSpecies = 0, dCubeMissing = 0, dFrozenWindows = 0;
+    private boolean dRemountTrigger = false;
     private long dowseCubeAlertAt = 0;
     private int dowseCount = 0, dowseStuckResets = 0;
     private int dTicks = 0;
@@ -5628,6 +5629,31 @@ public class RadiantAlertClient implements ClientModInitializer {
         return out;
     }
 
+    /** Mounted but not able to move at all: press R (the same message: Ursaluna goes back into its ball), then the ride routine throws it out and gets on. */
+    private void dowseRemount(MinecraftClient client, long now) {
+        autoLog("DOWSE cannot move on Ursaluna - recalling it (R) and getting on again");
+        releaseKeys(client);
+        dPath = List.of();
+        dowseGoal = null;
+        dRouteLocked = false;
+        dNextPath = null;
+        dNextGoal = null;
+        dStuckStrikes = 0;
+        try {
+            List<Pokemon> party = readParty();
+            for (int i = 0; i < party.size(); i++) {
+                Pokemon p = party.get(i);
+                if (p != null && p.getSpecies().getName().toLowerCase(Locale.ROOT).contains(RIDE_SPECIES)) {
+                    trySendOutPacket(i);
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            autoLog("DOWSE could not recall Ursaluna: " + t);
+        }
+        dowseRideRetryAt = now + 2500;                               // time to go back into the ball; then the normal ride routine runs
+    }
+
     private boolean isIgnoredSpot(double x, double z) {
         for (double[] e : dIgnoredSpots) {
             if (Math.hypot(x - e[0], z - e[1]) < 5) return true;
@@ -5799,6 +5825,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         dSlow = false;
         dZygardeTries = 0;
         dowseSpotWaitSince = 0;
+        dFrozenWindows = 0;
+        dRemountTrigger = false;
     }
 
     /**
@@ -5852,6 +5880,15 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog(String.format("DOWSE new exploring centre %.0f, %.0f", base.x, base.z));
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
+
+        // cannot move at all on Ursaluna: press R (it goes back in its ball), then get on it again
+        if (dRemountTrigger) {
+            dRemountTrigger = false;
+            if (mount != null) {
+                dowseRemount(client, now);
+                return;
+            }
+        }
 
         // down in a hole (even one block deep, a wide mount cannot always get out by planning): try ways up until one works
         if (dEscapeActive) {
@@ -6662,6 +6699,15 @@ public class RadiantAlertClient implements ClientModInitializer {
             dFwdTicks = 0;
             dStuckX = base.x;
             dStuckZ = base.z;
+            if (tried && moved < 0.3 && mount != null) {      // pushing forward and not moving at all: Ursaluna may be stuck "under" us
+                int need = System.currentTimeMillis() - lastHomeSentAt < 30000 ? 1 : 2;      // right after a warp it is checked sooner
+                if (++dFrozenWindows >= need) {
+                    dFrozenWindows = 0;
+                    dRemountTrigger = true;
+                }
+            } else if (tried) {
+                dFrozenWindows = 0;
+            }
             if (moved < 1.5 && tried) {
                 dStuckStrikes++;
                 autoLog(String.format("DOWSE stuck %d at %.1f, %.1f", dStuckStrikes, base.x, base.z));

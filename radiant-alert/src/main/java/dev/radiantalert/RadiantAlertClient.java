@@ -66,6 +66,11 @@ import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Box;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
@@ -93,6 +98,7 @@ import java.util.function.Predicate;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -117,8 +123,11 @@ import java.util.stream.Stream;
  *  /radiantalert center <1-6> which centre Area Zero warps back to (starts as 4, so /warp center4)
  *  /radiantalert ad <text>    runs /ad <text> now and every 5 minutes, and checks that it shows up in the global chat;
  *                             /radiantalert ad (no text) stops it, or starts the remembered ad again
+ *  (while any automatic feature is on: /feed when hunger is low, /healpokemon when a Pokémon has fainted)
  *  /radiantalert wt           wonder trades one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes; again to stop;
  *                             /radiantalert wt test tries the whole thing once but does NOT click the tick
+ *  /radiantalert update <channel id>  reports Zygarde Cells / Cores (and their catches) to that Discord channel through the bot;
+ *                             /radiantalert update off stops, /radiantalert update alone: status or on again with the saved channel
  *  /radiantalert discord <token>  starts the Discord bot (balcheck [name], baltop) and remembers the token;
  *                             /radiantalert discord starts it with the remembered token, ... stop stops it
  *  /radiantalert scan         Area Zero dowsing: shows the bar as warmer / colder and points at the actual spawn spot (the
@@ -422,6 +431,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     // ---- catching ----
     private PokemonEntity target = null;
     private String targetName = "";
+    private boolean coreCatch = false;                   // catching a Zygarde Core (see startCoreCatch)
     private boolean allowPremiumBalls = false;
     private int catchTicks, throwsDone, throwCooldown, switchWait;
     private Phase phase = Phase.READY;
@@ -505,7 +515,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private boolean adRetried = false;
     private static final long AD_INTERVAL_MS = 5 * 60 * 1000L;
     private final Set<UUID> paradoxSeen = new HashSet<>();   // wild Paradox Pokémon already dealt with
-    private long lastSpoonAt = 0;
+    private long lastSpoonAt = 0, noSpoonUntil = 0;       // noSpoonUntil: after a fight went badly, Paradox Pokémon are treated as if there were no spoon
     private boolean lastSpoonOk = false, fleeing = false;
     private final Map<UUID, PokemonEntity> dangerMons = new HashMap<>();   // wild Alphas / Paradox Pokémon that are not catch targets: they kill the rider
     private final Set<UUID> dangerSeen = new HashSet<>();
@@ -588,6 +598,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         loadHomeName();
         loadCenterNumber();
         loadAreaZeroLast();
+        loadUpdateFile();
         loadAdFile();
         loadDiscordFile();
 
@@ -629,6 +640,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         : "Auto-rejoin OFF.");
                     return 1;
                 }))
+                .then(ClientCommandManager.literal("update")
+                    .executes(ctx -> {
+                        updateCommand(MinecraftClient.getInstance(), null);
+                        return 1;
+                    })
+                    .then(ClientCommandManager.argument("channel", StringArgumentType.greedyString()).executes(ctx -> {
+                        updateCommand(MinecraftClient.getInstance(), StringArgumentType.getString(ctx, "channel"));
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("wt")
                     .executes(ctx -> {
                         wtToggle(MinecraftClient.getInstance());
@@ -766,6 +786,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         adTick(client);
         discordTick(client);
         wtTick(client);
+        vitalsTick(client);
         if (scanning || areaZeroMode) scanTick(client);
 
         if (pendingWormhole != null) {
@@ -1271,6 +1292,23 @@ public class RadiantAlertClient implements ClientModInitializer {
         String lower = text.toLowerCase(Locale.ROOT);
         adCheckChat(text, lower);
         discordChatLine(text);
+        if (areaZeroMode && !text.startsWith("[RadiantAlert]") && lower.contains("another party is fighting this pokemon")) {
+            spoonHandled.clear();                       // the Paradox Pokémon is locked by someone else: ignore it, treat it as if there were no spoon
+            autoLog("PARADOX locked by another party - ignoring it and keeping away from it: " + text);
+        }
+        if (areaZeroMode && !text.startsWith("[RadiantAlert]") && lower.contains("zygarde") && lower.contains("appeared")) {
+            if (lower.contains("core")) {                                   // "<icon> A Blue / Red Zygarde Core has appeared! Catch it!"
+                String color = lower.contains("blue") ? "Blue" : lower.contains("red") ? "Red" : "";
+                rewardQueue.add("core:" + color);
+                discordUpdate("A " + (color.isEmpty() ? "" : color + " ") + "Zygarde Core has spawned!");
+            } else if (lower.contains("cell")) {                            // "x Zygarde Cells have appeared!"
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)").matcher(lower);
+                int n = m.find() ? Integer.parseInt(m.group(1)) : 0;
+                rewardQueue.add("cells:" + n);
+                discordUpdate("Zygarde Cells have spawned" + (n > 0 ? " (" + n + ")" : "") + "!");
+            }
+            autoLog("REWARD message: " + text);
+        }
         if ((areaZeroMode || autoCatchEnabled) && !text.startsWith("[RadiantAlert]") && lower.contains("paradox") && lower.contains("spawned")) {
             MinecraftClient spoonClient = MinecraftClient.getInstance();
             spoonClient.execute(() -> useAlakazamSpoon(spoonClient, "the server said a Paradox Pokémon spawned"));
@@ -1402,11 +1440,30 @@ public class RadiantAlertClient implements ClientModInitializer {
     // ============================== Catching ==============================
 
     private void startCatch(MinecraftClient client, PokemonEntity e, boolean radiant) {
+        coreCatch = false;
         beginCatch(client, e, radiant, false);
+    }
+
+    /**
+     * A Zygarde Core that the dowsing spot spawned: any ball (not the Master Ball until every other one is used up), no ball limit;
+     * but the Master / Ancient Origin balls straight away if a clear-up is about to happen or it is shiny / radiant.
+     */
+    private void startCoreCatch(MinecraftClient client, PokemonEntity e) {
+        coreCatch = true;
+        beginCatch(client, e, false, false);
+        if (task == Task.CATCH && target == e) {
+            Pokemon pk = e.getPokemon();
+            allowPremiumBalls = pk.getShiny() || hasAspect(pk, "radiant") || clearWarningActive();
+            allowMasterLast = !allowPremiumBalls;
+            autoLog("CATCH Zygarde Core: premium balls now=" + allowPremiumBalls);
+        } else {
+            coreCatch = false;
+        }
     }
 
     /** An Ultra Beast at the end of a wormhole: Beast Balls only, no ball limit, then home. */
     private void startUltraBeastCatch(MinecraftClient client, PokemonEntity e) {
+        coreCatch = false;
         beginCatch(client, e, false, true);
     }
 
@@ -1445,6 +1502,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (ultraBeast) {
             client.player.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 0.8f);
             say(client, "ULTRA BEAST! Heading to " + targetName + " - Beast Balls until it's caught.");
+        } else if (coreCatch) {
+            say(client, "Heading to the Zygarde Core to catch it.");
         } else {
             say(client, "Heading to " + (radiant ? "Radiant " : "Shiny ") + targetName
                 + (radiant ? " (Master/Ancient Origin balls allowed)." : " (no Master/Ancient Origin balls).")
@@ -1603,7 +1662,8 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             return -1;
         }
-        List<String> order = allowPremiumBalls ? BALLS_RADIANT : BALLS_SHINY;
+        boolean premium = allowPremiumBalls || (coreCatch && clearWarningActive());   // (a clear-up announced during the catch: use the big balls now)
+        List<String> order = premium ? BALLS_RADIANT : BALLS_SHINY;
         for (String wanted : order) {
             for (int i = 0; i < 36; i++) {
                 ItemStack s = player.getInventory().getStack(i);
@@ -1621,7 +1681,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             return i;
         }
         // premium balls: a radiant may use them; a starter / Ralts shiny only falls back to the Master Ball, last of all
-        if (allowPremiumBalls) {
+        if (premium) {
             for (int i = 0; i < 36; i++) {
                 ItemStack s = player.getInventory().getStack(i);
                 if (s.isEmpty()) continue;
@@ -1747,9 +1807,11 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private void stopAuto(MinecraftClient client, String message) {
+        final boolean wasCore = coreCatch;
         boolean goHome = !noHomeOnStop;   // a catch always ends by going home, however it ended - except when stopped by hand / by a server change
         noHomeOnStop = false;
         ubCatch = false;
+        coreCatch = false;
         killMode = false;
         battleFirst = false;
         battleStarted = false;
@@ -1768,6 +1830,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         restoreSwaps(client);
         autoLog("CATCH stop: " + message);
         say(client, message);
+        if (wasCore) discordUpdate("Zygarde Core catch finished: " + message);
         if (goHome) sendHome(client);
     }
 
@@ -3692,6 +3755,10 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     private void resetAllFeatures(MinecraftClient c, String why) {
         areaZeroMode = false;
+        rewardState = 0;
+        rewardQueue.clear();
+        cellsPending = false;
+        coresPending = 0;
         areaZeroStill = false;
         autoCatchEnabled = false;
         autoWormholeEnabled = false;
@@ -5038,6 +5105,52 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
+    // ============================== Hunger and fainted Pokémon ==============================
+    //
+    // While any automatic feature is on: when the hunger bar gets low it sends /feed, and when a party Pokémon has fainted it sends
+    // /healpokemon. If a Pokémon faints soon after the Alakazam spoon was used on a Paradox Pokémon, that fight went badly: Paradox
+    // Pokémon are then treated as if there were no spoon (kept away from) for 10 minutes.
+
+    private static final int FEED_BELOW = 12;                // food level (20 = full) at or under which it feeds you
+    private long vitalsAt = 0, lastFeedAt = 0, lastHealAt = 0;
+
+    private void vitalsTick(MinecraftClient client) {
+        ClientPlayerEntity player = client.player;
+        if (player == null || client.world == null) return;
+        if (!(areaZeroMode || autoCatchEnabled || autoWormholeEnabled || autoCleanEnabled || autoHoopaEnabled)) return;
+        long now = System.currentTimeMillis();
+        if (now - vitalsAt < 2000) return;
+        vitalsAt = now;
+        if (!player.isAlive() || client.currentScreen != null) return;
+
+        if (player.getHungerManager().getFoodLevel() <= FEED_BELOW && now - lastFeedAt > 30000) {
+            lastFeedAt = now;
+            player.networkHandler.sendChatCommand("feed");
+            autoLog("VITALS hunger is low (" + player.getHungerManager().getFoodLevel() + "/20) - sent /feed");
+        }
+
+        if (now - lastHealAt > 20000 && reviveStage == 0 && !inCobblemonBattle()) {
+            boolean fainted = false;
+            try {
+                for (Pokemon p : readParty()) {
+                    if (p != null && p.getCurrentHealth() <= 0) { fainted = true; break; }
+                }
+            } catch (Throwable ignored) {
+                // party not readable right now
+            }
+            if (fainted) {
+                lastHealAt = now;
+                player.networkHandler.sendChatCommand("healpokemon");
+                autoLog("VITALS a Pokémon has fainted - sent /healpokemon");
+                if (lastSpoonOk && now - lastSpoonAt < 300000) {          // it fainted not long after the spoon was used on a Paradox Pokémon
+                    noSpoonUntil = now + 600000;
+                    spoonHandled.clear();
+                    autoLog("PARADOX a Pokémon fainted after using the spoon - treating Paradox Pokémon as if there were no spoon for 10 minutes");
+                }
+            }
+        }
+    }
+
     // ============================== Ad: remembered in a file ==============================
 
     private static Path adFile() {
@@ -5088,6 +5201,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     private volatile DiscordBot discordBot = null;
     private String discordSavedToken = "";
     private final List<String> discordNotes = Collections.synchronizedList(new ArrayList<>());
+    private volatile boolean updateEnabled = false;             // /radiantalert update <channel id>: events go to that Discord channel
+    private String updateChannel = "";
     private volatile Predicate<String> dcFilter = null;
     private final List<String> dcLines = Collections.synchronizedList(new ArrayList<>());
     private final ExecutorService discordWork = Executors.newSingleThreadExecutor(r -> {
@@ -5139,6 +5254,84 @@ public class RadiantAlertClient implements ClientModInitializer {
             discordNotes.clear();
         }
         for (String n : copy) say(client, "[Discord] " + n);
+    }
+
+    private static Path updateFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("radiantalert-update.txt");
+    }
+
+    private void saveUpdateFile() {
+        try {
+            Files.writeString(updateFile(), updateChannel + "\n" + (updateEnabled ? "on" : "off") + "\n");
+        } catch (IOException e) {
+            LOG.warn("RadiantAlert: could not save the update channel", e);
+        }
+    }
+
+    private void loadUpdateFile() {
+        try {
+            Path f = updateFile();
+            if (!Files.exists(f)) return;
+            List<String> lines = Files.readAllLines(f);
+            if (lines.isEmpty()) return;
+            updateChannel = lines.get(0).trim();
+            updateEnabled = !updateChannel.isEmpty() && lines.size() > 1 && lines.get(1).trim().equals("on");
+        } catch (Throwable t) {
+            LOG.warn("RadiantAlert: could not read the saved update channel", t);
+        }
+    }
+
+    /** /radiantalert update <channel id>: the channel the events are sent to ("off" stops; with nothing: status, or on again with the saved channel). */
+    private void updateCommand(MinecraftClient client, String arg) {
+        String a = arg == null ? "" : arg.trim();
+        if (a.equalsIgnoreCase("off") || a.equalsIgnoreCase("stop")) {
+            updateEnabled = false;
+            saveUpdateFile();
+            say(client, "Discord updates are OFF.");
+            return;
+        }
+        if (a.isEmpty()) {
+            if (updateEnabled) {
+                say(client, "Discord updates are ON, going to channel " + updateChannel + ". /radiantalert update off stops them.");
+            } else if (!updateChannel.isEmpty()) {
+                updateEnabled = true;
+                saveUpdateFile();
+                say(client, "Discord updates are ON again, going to channel " + updateChannel + ".");
+            } else {
+                say(client, "Usage: /radiantalert update <Discord channel ID> - Zygarde Cells / Cores and their catches are reported there (needs /radiantalert discord).");
+            }
+            return;
+        }
+        if (!a.matches("\\d{15,25}")) {
+            say(client, "That doesn't look like a channel ID (a long number: with Developer Mode on in Discord, right-click the channel > Copy Channel ID).");
+            return;
+        }
+        updateChannel = a;
+        updateEnabled = true;
+        saveUpdateFile();
+        DiscordBot b = discordBot;
+        say(client, "Discord updates are ON, going to channel " + a + (b == null || b.stopped ? ". The Discord bot is not running yet: start it with /radiantalert discord." : "."));
+        discordUpdate("Updates from " + client.getSession().getUsername() + " are now sent to this channel.");
+    }
+
+    /** Sends an event to the update channel (needs the bot to be running); never blocks the game. */
+    private void discordUpdate(String text) {
+        if (!updateEnabled || updateChannel.isEmpty()) return;
+        DiscordBot b = discordBot;
+        if (b == null || b.stopped) {
+            autoLog("UPDATE not sent (the Discord bot is not running): " + text);
+            return;
+        }
+        final String channel = updateChannel;
+        final String msg = "[" + MinecraftClient.getInstance().getSession().getUsername() + "] " + text;
+        discordWork.execute(() -> {
+            try {
+                b.send(channel, msg);
+                autoLog("UPDATE sent: " + text);
+            } catch (Throwable t) {
+                autoLog("UPDATE failed: " + t);
+            }
+        });
     }
 
     private void discordCommand(MinecraftClient client, String arg) {
@@ -5730,6 +5923,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         ClientPlayerEntity player = client.player;
         if (player == null || client.interactionManager == null) return false;
         long now = System.currentTimeMillis();
+        if (now < noSpoonUntil) {
+            autoLog("PARADOX " + why + " - not using the spoon for now: keeping away from it");
+            return false;
+        }
         if (now - lastSpoonAt < 3000) return lastSpoonOk;
         Hand hand = null;
         if (isAlakazamSpoon(player.getMainHandStack())) hand = Hand.MAIN_HAND;
@@ -6096,6 +6293,255 @@ public class RadiantAlertClient implements ClientModInitializer {
         dowseRideRetryAt = now + 2500;                               // time to go back into the ball; then the normal ride routine runs
     }
 
+    // ============================== The dowsing spot's reward ==============================
+    //
+    // A little after a spot is collected the server says "x Zygarde Cells have appeared!" (stand near the spot, hold the Zygarde Cube
+    // and right-click every cell) or "A Blue / Red Zygarde Core has appeared! Catch it!" (a real Pokémon: throw balls at it).
+
+    private static final long REWARD_WAIT_MS = 150_000L;       // how long to wait at the spot for the first message
+    private static final long REWARD_MORE_MS = 45_000L;        // and for more (more cells, another Core) after each reward
+    private int rewardState = 0;                               // 0 none, 1 waiting for a message, 2 collecting cells, 3 catching Cores
+    private long rewardStateAt = 0, rewardSpotAt = 0, rewardNextAt = 0, rewardWaitMs = REWARD_WAIT_MS;
+    private Vec3d rewardSpot = null;
+    private boolean rewardDumped = false, rewardRecalled = false, cellsPending = false;
+    private int coresPending = 0, cellsSeen = 0;
+    private final ConcurrentLinkedQueue<String> rewardQueue = new ConcurrentLinkedQueue<>();   // "cells:5", "core:Blue" from the chat
+    private final Map<UUID, Integer> rewardTries = new HashMap<>();
+
+    private void rewardFinish(String why) {
+        autoLog("REWARD done: " + why);
+        rewardState = 0;
+        cellsPending = false;
+        coresPending = 0;
+        rewardQueue.clear();
+        dowseGoal = null;
+        dPath = List.of();
+    }
+
+    /** One reward is done: on to the next Core if there is one, otherwise wait a little for more before carrying on with the hunt. */
+    private void rewardNext(long now) {
+        rewardState = coresPending > 0 ? 3 : 1;
+        rewardStateAt = now;
+        rewardWaitMs = REWARD_MORE_MS;
+        rewardRecalled = false;
+        rewardTries.clear();
+        dowseGoal = null;
+        dPath = List.of();
+    }
+
+    /** The same message as pressing R for Ursaluna: it goes back into its ball (and you are off it). */
+    private void recallRideMon() {
+        try {
+            List<Pokemon> party = readParty();
+            for (int i = 0; i < party.size(); i++) {
+                Pokemon p = party.get(i);
+                if (p != null && p.getSpecies().getName().toLowerCase(Locale.ROOT).contains(RIDE_SPECIES)) {
+                    trySendOutPacket(i);
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            autoLog("REWARD could not recall Ursaluna: " + t);
+        }
+    }
+
+    /** Puts the Zygarde Cube in the main hand (swapping it out of the inventory if needed). True when it is held. */
+    private boolean rewardHoldCube(MinecraftClient client, ClientPlayerEntity player) {
+        if (isZygardeCube(player.getMainHandStack())) return true;
+        for (int i = 0; i < 9; i++) {
+            if (isZygardeCube(player.getInventory().getStack(i))) {
+                player.getInventory().selectedSlot = i;
+                return false;                                      // held from the next tick
+            }
+        }
+        for (int i = 9; i < 36; i++) {
+            if (isZygardeCube(player.getInventory().getStack(i)) && client.interactionManager != null) {
+                client.interactionManager.clickSlot(player.playerScreenHandler.syncId, i, player.getInventory().selectedSlot, SlotActionType.SWAP, player);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** The cells near the spot: wild Zygarde Pokémon, or anything whose type, name or item name says Zygarde / cell. */
+    private List<Entity> rewardCells(MinecraftClient client, ClientPlayerEntity player, Vec3d center) {
+        List<Entity> out = new ArrayList<>();
+        Box box = new Box(center.x - 35, center.y - 15, center.z - 35, center.x + 35, center.y + 15, center.z + 35);
+        for (Entity e : client.world.getOtherEntities(player, box)) {
+            if (e.isRemoved() || e == player.getVehicle() || e instanceof PlayerEntity) continue;
+            if (e instanceof PokemonEntity pe) {
+                if (pe.getOwnerUuid() == null && pe.getPokemon().getSpecies().getName().toLowerCase(Locale.ROOT).contains("zygarde")) out.add(e);
+                continue;
+            }
+            String type = Registries.ENTITY_TYPE.getId(e.getType()).toString().toLowerCase(Locale.ROOT);
+            String name = e.hasCustomName() ? e.getCustomName().getString().toLowerCase(Locale.ROOT) : "";
+            String item = e instanceof ItemEntity ie ? ie.getStack().getName().getString().toLowerCase(Locale.ROOT) : "";
+            String all = type + " " + name + " " + item;
+            if (all.contains("zygarde") || all.contains("cell")) out.add(e);
+        }
+        return out;
+    }
+
+    private void rewardDump(MinecraftClient client, ClientPlayerEntity player, Vec3d center) {
+        autoLog("REWARD nothing that looks like a cell near " + xyz(center) + ". Entities within 25 blocks:");
+        int n = 0;
+        for (Entity e : client.world.getOtherEntities(player, new Box(center.x - 25, center.y - 12, center.z - 25, center.x + 25, center.y + 12, center.z + 25))) {
+            if (e instanceof PlayerEntity) continue;
+            if (n++ >= 40) break;
+            autoLog("REWARD   " + Registries.ENTITY_TYPE.getId(e.getType()) + (e.hasCustomName() ? " \"" + e.getCustomName().getString() + "\"" : "")
+                + (e instanceof PokemonEntity pe ? " (" + pe.getPokemon().getSpecies().getName() + ")" : "")
+                + " at " + xyz(e.getPos()) + " dist " + String.format("%.1f", player.distanceTo(e)));
+        }
+    }
+
+    private void rewardInteract(MinecraftClient client, ClientPlayerEntity player, Entity e) {
+        if (client.interactionManager == null) return;
+        client.interactionManager.interactEntityAtLocation(player, e, new EntityHitResult(e, e.getBoundingBox().getCenter()), Hand.MAIN_HAND);
+        client.interactionManager.interactEntity(player, e, Hand.MAIN_HAND);
+        player.swingHand(Hand.MAIN_HAND);
+    }
+
+    private void dowseReward(MinecraftClient client, ClientPlayerEntity player, Entity mount, Vec3d base, long now) {
+        // what the server has said since the last tick (several messages can have come: more cells, more Cores)
+        String msg;
+        while ((msg = rewardQueue.poll()) != null) {
+            if (rewardSpot == null || now - rewardSpotAt > 300000) rewardSpot = base;
+            rewardSpotAt = now;
+            if (msg.startsWith("core:")) {
+                coresPending++;
+            } else {
+                cellsPending = true;
+                try {
+                    cellsSeen = Integer.parseInt(msg.substring(6));
+                } catch (Throwable ignored) {
+                    cellsSeen = 0;
+                }
+            }
+            autoLog("REWARD queued " + msg + " (cores waiting " + coresPending + ")");
+        }
+        if (cellsPending) {                                             // cells first (they are collected while riding), then the Cores
+            cellsPending = false;
+            if (rewardState != 2) {
+                rewardState = 2;
+                rewardTries.clear();
+                rewardDumped = false;
+                say(client, "Zygarde Cells appeared" + (cellsSeen > 0 ? " (" + cellsSeen + ")" : "") + " - collecting them with the Zygarde Cube.");
+            }
+            rewardStateAt = now;
+        } else if (coresPending > 0 && rewardState != 2 && rewardState != 3) {
+            rewardState = 3;
+            rewardStateAt = now;
+            rewardRecalled = false;
+            say(client, "A Zygarde Core appeared - going to catch it" + (coresPending > 1 ? " (" + coresPending + " of them)." : "."));
+        }
+        if (rewardState == 0) return;
+        Vec3d spot = rewardSpot != null ? rewardSpot : base;
+
+        if (rewardState == 1) {                                        // waiting at the spot for a message
+            if (now - rewardStateAt > rewardWaitMs) {
+                rewardFinish("nothing more came within " + (rewardWaitMs / 1000) + " s");
+                return;
+            }
+            if (Math.hypot(base.x - spot.x, base.z - spot.z) > 6) {    // pushed away from the spot: back to it
+                dowseWalk(client, player, spot, 3.0, 8.0, false, 6);
+            } else {
+                releaseKeys(client);
+            }
+            return;
+        }
+
+        if (rewardState == 3) {                                        // a Core: a real Pokémon, catch it
+            if (now - rewardStateAt > 25000) {
+                autoLog("REWARD a Zygarde Core never showed up");
+                discordUpdate("A Zygarde Core was announced, but I never found it.");
+                coresPending--;
+                rewardNext(now);
+                return;
+            }
+            if (mount != null) {                                       // catch it on foot: Ursaluna goes back into its ball first
+                if (!rewardRecalled) {
+                    rewardRecalled = true;
+                    recallRideMon();
+                    rewardNextAt = now + 1800;
+                }
+                releaseKeys(client);
+                return;
+            }
+            PokemonEntity core = null;
+            double best = 1e9;
+            for (PokemonEntity pe : client.world.getEntitiesByClass(PokemonEntity.class, player.getBoundingBox().expand(60), x -> x.getOwnerUuid() == null && !x.isRemoved())) {
+                if (!pe.getPokemon().getSpecies().getName().toLowerCase(Locale.ROOT).contains("zygarde")) continue;
+                double d = Math.hypot(pe.getX() - spot.x, pe.getZ() - spot.z);
+                if (d < best) { best = d; core = pe; }
+            }
+            if (core == null) {
+                releaseKeys(client);
+                return;
+            }
+            autoLog("REWARD catching a Zygarde Core at " + xyz(core.getPos()) + " (" + coresPending + " waiting)");
+            coresPending--;
+            rewardNext(now);                                           // (the hunt comes back to this: the next Core, or waiting for more)
+            stopDowse(client, "");
+            startCoreCatch(client, core);
+            return;
+        }
+
+        // rewardState == 2: the cells
+        if (now - rewardStateAt > 60000) {
+            discordUpdate("Stopped collecting the Zygarde Cells after 60 s.");
+            rewardNext(now);
+            return;
+        }
+        if (!rewardHoldCube(client, player)) {
+            releaseKeys(client);
+            if (now - rewardStateAt > 6000) {
+                say(client, "I can't find the Zygarde Cube to collect the cells with.");
+                discordUpdate("I could not collect the Zygarde Cells: no Zygarde Cube found.");
+                rewardNext(now);
+            }
+            return;
+        }
+        Entity next = null;
+        double bestD = 1e9;
+        for (Entity e : rewardCells(client, player, spot)) {
+            if (rewardTries.getOrDefault(e.getUuid(), 0) >= 4) continue;       // would not collect: leave it
+            double d = player.distanceTo(e);
+            if (d < bestD) { bestD = d; next = e; }
+        }
+        if (next == null) {
+            if (rewardTries.isEmpty() && now - rewardStateAt < 9000) {          // none seen yet: they may take a moment to show
+                releaseKeys(client);
+                return;
+            }
+            if (rewardTries.isEmpty()) {
+                if (!rewardDumped) {
+                    rewardDumped = true;
+                    rewardDump(client, player, spot);
+                }
+                say(client, "I can't find the Zygarde Cells near the spot (details in radiantalert-auto.txt).");
+                discordUpdate("Zygarde Cells spawned but I could not find them to collect.");
+            } else {
+                autoLog("REWARD cells collected (" + rewardTries.size() + ")");
+                discordUpdate("Collected the Zygarde Cells (" + rewardTries.size() + ").");
+            }
+            rewardNext(now);
+            return;
+        }
+        Vec3d eye = player.getEyePos();
+        double reach = eye.distanceTo(next.getBoundingBox().getCenter());
+        if (reach <= 3.6) {                                            // in reach: right-click it (a few times a second)
+            releaseKeys(client);
+            if (now >= rewardNextAt) {
+                rewardNextAt = now + 450;
+                rewardTries.merge(next.getUuid(), 1, Integer::sum);
+                rewardInteract(client, player, next);
+                autoLog("REWARD right-clicked " + Registries.ENTITY_TYPE.getId(next.getType()) + " at " + xyz(next.getPos()));
+            }
+        } else {
+            dowseWalk(client, player, next.getPos(), 1.2, 14.0, false, 3);
+        }
+    }
+
     private boolean isIgnoredSpot(double x, double z) {
         for (double[] e : dIgnoredSpots) {
             if (Math.hypot(x - e[0], z - e[1]) < 5) return true;
@@ -6375,7 +6821,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         if (now - dLongStart >= 40000) {
             double moved = Math.hypot(base.x - dLongPos.x, base.z - dLongPos.z);
-            boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode) || "still".equals(dMode);
+            boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode) || "still".equals(dMode) || "reward".equals(dMode);
             dLongPos = base;
             dLongStart = now;
             if (moved < 20 && !waiting) {
@@ -6397,7 +6843,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
 
         // Ursaluna: the hunt is never done on foot - throw it out nearby and get on, again and again until riding
-        if (!dowseRideDisabled && mount == null) {
+        if (!dowseRideDisabled && mount == null && rewardState != 3) {      // (not while a Zygarde Core is being caught: that is done on foot)
             releaseKeys(client);
             if (now >= dowseRideRetryAt) {
                 dowseRideRetryAt = now + 4000;
@@ -6416,7 +6862,13 @@ public class RadiantAlertClient implements ClientModInitializer {
             dowseLastFound = scanFoundAt;
             dowseCount++;
             autoLog("DOWSE collected spot #" + dowseCount + " (the bar went away at the spot)");
-            say(client, "Dowsing spot #" + dowseCount + " collected. Looking for the next one.");
+            say(client, "Dowsing spot #" + dowseCount + " collected. Waiting here for its reward...");
+            rewardSpot = base;                                        // the reward appears at the spot: stay here until it does
+            rewardSpotAt = now;
+            rewardState = 1;
+            rewardStateAt = now;
+            rewardWaitMs = REWARD_WAIT_MS;
+            rewardTries.clear();
             dowseGoal = null;
             dowseSpotWaitSince = 0;
             dSearchUntil = 0;
@@ -6453,6 +6905,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         PokemonEntity threat = nearestThreat(client, base);        // an Alpha / a Paradox with no spoon for it: getting away comes first
         String mode;
         if (threat != null) mode = "flee";
+        else if (rewardState != 0 || !rewardQueue.isEmpty()) mode = "reward";           // the spot's reward: cells to collect, a Core to catch
         else if (scanExact != null) mode = "spot";
         else if (barOn && now < dSearchUntil && dSearchCenter != null) mode = "search";
         else if (barOn && est != null) mode = "bar";
@@ -6481,6 +6934,10 @@ public class RadiantAlertClient implements ClientModInitializer {
             dowseSpotWaitSince = 0;
         }
 
+        if ("reward".equals(mode)) {
+            dowseReward(client, player, mount, base, now);
+            return;
+        }
         if ("still".equals(mode)) {                                // sitting still, on Ursaluna: a bar or a spot showing up changes the mode
             releaseKeys(client);
             dowseTrackStart = now;

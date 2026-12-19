@@ -126,6 +126,7 @@ import java.util.stream.Stream;
  *  (while any automatic feature is on: /feed when hunger is low, /healpokemon when a Pokémon has fainted)
  *  /radiantalert wt           wonder trades one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes; again to stop;
  *                             /radiantalert wt test tries the whole thing once but does NOT click the tick
+ *  /radiantalert mention <user id>  that Discord user is @-ed when a shiny / radiant Zygarde spawns
  *  /radiantalert update <channel id>  reports Zygarde Cells / Cores (and their catches) to that Discord channel through the bot;
  *                             /radiantalert update off stops, /radiantalert update alone: status or on again with the saved channel
  *  /radiantalert discord <token>  starts the Discord bot (balcheck [name], baltop) and remembers the token;
@@ -521,7 +522,11 @@ public class RadiantAlertClient implements ClientModInitializer {
     private final Set<UUID> dangerSeen = new HashSet<>();
     private final Set<UUID> spoonHandled = new HashSet<>();
     private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
-    private long dTooHighSince = 0, userPausedUntil = 0, dWetLogAt = 0;
+    private long dTooHighSince = 0, userPausedUntil = 0, dWetLogAt = 0, dJumpHoldStart = 0, dJumpCooldownUntil = 0, dRouteBlockAt = 0;
+    private boolean dJumpHold = false;                     // holding the jump key (the charged jump) to reach a dowsing spot
+    private int dJumpTries = 0;
+    private float dObsBias = 0;                           // swerve (degrees) away from something ahead
+    private String mentionId = "";                        // /radiantalert mention: who is @-ed when a shiny / radiant Zygarde spawns
     private double dWinTravel = 0, dLongTravel = 0, dSpotBestRoute = 1e9;      // distances actually ridden (not just how far from the start)
     private Vec3d dTravelPrev = null;
     private int dLongFwd = 0, dLongTicks = 0, dEscapeFromStrikes = 0, dSpotCloser = 0;
@@ -606,6 +611,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         loadCenterNumber();
         loadAreaZeroLast();
         loadUpdateFile();
+        loadMention();
         loadAdFile();
         loadDiscordFile();
 
@@ -647,6 +653,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         : "Auto-rejoin OFF.");
                     return 1;
                 }))
+                .then(ClientCommandManager.literal("mention")
+                    .executes(ctx -> {
+                        mentionCommand(MinecraftClient.getInstance(), null);
+                        return 1;
+                    })
+                    .then(ClientCommandManager.argument("user", StringArgumentType.greedyString()).executes(ctx -> {
+                        mentionCommand(MinecraftClient.getInstance(), StringArgumentType.getString(ctx, "user"));
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("update")
                     .executes(ctx -> {
                         updateCommand(MinecraftClient.getInstance(), null);
@@ -1152,7 +1167,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                     e.getBlockX(), e.getBlockY(), e.getBlockZ(), dist)).formatted(Formatting.GRAY));
         client.player.sendMessage(msg, false);
         client.player.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 1.5f);
-        discordUpdate("A " + String.join(" + ", tags) + " " + e.getPokemon().getSpecies().getName() + " spawned at "
+        String ping = !mentionId.isEmpty() && e.getPokemon().getSpecies().getName().toLowerCase(Locale.ROOT).contains("zygarde") ? "<@" + mentionId + "> " : "";
+        discordUpdate(ping + "A " + String.join(" + ", tags) + " " + e.getPokemon().getSpecies().getName() + " spawned at "
             + e.getBlockX() + ", " + e.getBlockY() + ", " + e.getBlockZ() + " (" + dist + " blocks away)!");
     }
 
@@ -4615,7 +4631,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             for (int[] d : nearDirs) {
                 if (kind(x + d[0], y + 1, z + d[1]) != 0 || kind(x + d[0], y, z + d[1]) != 0) nearSolid++;
             }
-            double cost = solid * 0.9 + nearSolid * 1.6;
+            double cost = solid * 1.3 + nearSolid * 3.2;                // (well clear of walls, trees and steps: it is wide and fast)
             for (double[] zone : avoid) {
                 if (Math.hypot(x + 0.5 - zone[0], z + 0.5 - zone[1]) < zone[2] * 2.2) cost += zone[3] * 1.5;   // (a wider berth for Alphas and the like)
             }
@@ -5356,6 +5372,55 @@ public class RadiantAlertClient implements ClientModInitializer {
         } catch (Throwable t) {
             LOG.warn("RadiantAlert: could not read the saved update channel", t);
         }
+    }
+
+    private static Path mentionFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("radiantalert-mention.txt");
+    }
+
+    private void loadMention() {
+        try {
+            Path f = mentionFile();
+            if (Files.exists(f)) {
+                List<String> lines = Files.readAllLines(f);
+                if (!lines.isEmpty() && lines.get(0).trim().matches("\\d{15,25}")) mentionId = lines.get(0).trim();
+            }
+        } catch (Throwable t) {
+            LOG.warn("RadiantAlert: could not read the saved mention", t);
+        }
+    }
+
+    /** /radiantalert mention <Discord user id>: that person is @-ed when a shiny or radiant Zygarde spawns ("off" stops). */
+    private void mentionCommand(MinecraftClient client, String arg) {
+        String a = arg == null ? "" : arg.trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("<@!?(\\d+)>").matcher(a);
+        if (m.matches()) a = m.group(1);                              // a pasted @mention works too
+        if (a.equalsIgnoreCase("off") || a.equalsIgnoreCase("stop")) {
+            mentionId = "";
+            try {
+                Files.deleteIfExists(mentionFile());
+            } catch (IOException ignored) {
+                // fine
+            }
+            say(client, "No one is @-ed any more.");
+            return;
+        }
+        if (a.isEmpty()) {
+            say(client, mentionId.isEmpty() ? "Usage: /radiantalert mention <Discord user ID> - that person is @-ed in the Discord update when a shiny or radiant Zygarde spawns."
+                : "When a shiny or radiant Zygarde spawns, user " + mentionId + " is @-ed. /radiantalert mention off stops it.");
+            return;
+        }
+        if (!a.matches("\\d{15,25}")) {
+            say(client, "That doesn't look like a user ID (a long number: with Developer Mode on in Discord, right-click the person > Copy User ID).");
+            return;
+        }
+        mentionId = a;
+        try {
+            Files.writeString(mentionFile(), a + "\n");
+        } catch (IOException e) {
+            LOG.warn("RadiantAlert: could not save the mention", e);
+        }
+        say(client, "User " + a + " will be @-ed in the Discord update when a shiny or radiant Zygarde spawns (needs /radiantalert update and the bot).");
     }
 
     /** /radiantalert update <channel id>: the channel the events are sent to ("off" stops; with nothing: status, or on again with the saved channel). */
@@ -6525,6 +6590,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             cellsPending = false;
             if (rewardState != 2) {
                 rewardState = 2;
+                rewardRecalled = false;
                 rewardTries.clear();
                 rewardDumped = false;
                 say(client, "Zygarde Cells appeared" + (cellsSeen > 0 ? " (" + cellsSeen + ")" : "") + " - collecting them with the Zygarde Cube.");
@@ -6588,9 +6654,18 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
 
-        // rewardState == 2: the cells
-        if (now - rewardStateAt > 60000) {
-            discordUpdate("Stopped collecting the Zygarde Cells after 60 s.");
+        // rewardState == 2: the cells - collected on foot (off Ursaluna), through water if need be: they are very valuable
+        if (mount != null) {
+            if (!rewardRecalled) {
+                rewardRecalled = true;
+                recallRideMon();
+                rewardNextAt = now + 1800;
+            }
+            releaseKeys(client);
+            return;
+        }
+        if (now - rewardStateAt > 90000) {
+            discordUpdate("Stopped collecting the Zygarde Cells after 90 s.");
             rewardNext(now);
             return;
         }
@@ -6640,7 +6715,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                 autoLog("REWARD right-clicked " + Registries.ENTITY_TYPE.getId(next.getType()) + " at " + xyz(next.getPos()));
             }
         } else {
-            dowseWalk(client, player, next.getPos(), 1.2, 14.0, false, 3);
+            dowseWalk(client, player, next.getPos(), 1.2, 60.0, false, 3);        // straight at it (water or not)
         }
     }
 
@@ -6669,6 +6744,72 @@ public class RadiantAlertClient implements ClientModInitializer {
             // cannot tell: carry on as normal
         }
         return false;
+    }
+
+    private static boolean solidish(ClientWorld world, int x, int y, int z) {
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockState st = world.getBlockState(pos);
+        if (st.isAir()) return false;
+        VoxelShape sh = st.getCollisionShape(world, pos);
+        return !sh.isEmpty() && sh.getMax(Direction.Axis.Y) > 0.6;
+    }
+
+    /**
+     * How far ahead (blocks) along a heading is there something the mount cannot just ride over: ground that rises two blocks or more
+     * at once, or a wall, a tree or a low roof where its body goes (checked across its width)? Gentle slopes and one-block steps are
+     * fine. -1 if the way is clear.
+     */
+    private static double obstacleDistance(ClientWorld world, Vec3d from, float yawDeg, double reach) {
+        double rad = Math.toRadians(yawDeg);
+        double fx = -Math.sin(rad), fz = Math.cos(rad);
+        double px = -fz, pz = fx;
+        int y0 = MathHelper.floor(from.y + 0.05);
+        double[] sides = {0.0, -1.1, 1.1};
+        int[] prev = {y0, y0, y0};
+        for (double d = 1.0; d <= reach; d += 0.5) {
+            for (int i = 0; i < 3; i++) {
+                int x = MathHelper.floor(from.x + fx * d + px * sides[i]);
+                int z = MathHelper.floor(from.z + fz * d + pz * sides[i]);
+                int g = Integer.MIN_VALUE;                              // where the feet would be in this column: standing room of 3, ground under it
+                for (int y = prev[i] - 3; y <= prev[i] + 3; y++) {
+                    if (solidish(world, x, y - 1, z) && !solidish(world, x, y, z) && !solidish(world, x, y + 1, z) && !solidish(world, x, y + 2, z)) {
+                        g = y;
+                        break;
+                    }
+                }
+                if (g == Integer.MIN_VALUE) {
+                    if (solidish(world, x, prev[i], z) || solidish(world, x, prev[i] + 1, z)) return d;      // solid where its body goes
+                    continue;                                                                                // a drop: not an obstacle here
+                }
+                if (g - prev[i] >= 2) return d;                                                               // a step of two blocks or more
+                prev[i] = g;
+            }
+        }
+        return -1;
+    }
+
+    /** The nearest of water / lava and obstacles ahead (-1 = clear). */
+    private static double blockedDistance(ClientWorld world, Vec3d from, float yawDeg, double reach, boolean waterCounts) {
+        double o = obstacleDistance(world, from, yawDeg, reach);
+        double w = waterCounts ? wetDistance(world, from, yawDeg, reach) : -1;
+        if (o < 0) return w;
+        if (w < 0) return o;
+        return Math.min(o, w);
+    }
+
+    /** Swerve away from what is ahead (toward the freer side) without slowing down; it eases off again once the way is clear. */
+    private float obstacleBias(ClientWorld world, Vec3d base, float headYaw, double bps, boolean waterCounts) {
+        double reach = MathHelper.clamp(4.0 + bps * 0.7, 5.0, 12.0);
+        if (blockedDistance(world, base, headYaw, reach, waterCounts) > 0) {
+            double l = blockedDistance(world, base, headYaw - 40, reach, waterCounts);
+            double r = blockedDistance(world, base, headYaw + 40, reach, waterCounts);
+            double lf = l < 0 ? reach + 1 : l;
+            double rf = r < 0 ? reach + 1 : r;
+            dObsBias = MathHelper.clamp(dObsBias + (rf >= lf ? 4.0f : -4.0f), -40.0f, 40.0f);
+        } else {
+            dObsBias *= 0.88f;
+        }
+        return dObsBias;
     }
 
     /** Water or lava in the square at the mount's feet (or just below)? */
@@ -6876,6 +7017,9 @@ public class RadiantAlertClient implements ClientModInitializer {
         dOrbitTicks = 0;
         dTooHighSince = 0;
         dYawFilt = Float.NaN;
+        dJumpHold = false;
+        dJumpTries = 0;
+        dObsBias = 0;
     }
 
     /**
@@ -7034,7 +7178,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
 
         // Ursaluna: the hunt is never done on foot - throw it out nearby and get on, again and again until riding
-        if (!dowseRideDisabled && mount == null && rewardState != 3) {      // (not while a Zygarde Core is being caught: that is done on foot)
+        if (!dowseRideDisabled && mount == null && rewardState != 2 && rewardState != 3) {      // (not while Zygarde Cells / Cores are being dealt with: that is done on foot)
             releaseKeys(client);
             if (now >= dowseRideRetryAt) {
                 dowseRideRetryAt = now + 4000;
@@ -7144,6 +7288,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         dAcceptPartial = true;
         dBigSearch = false;
         if (!"flee".equals(mode)) dFleeZone = null;
+        if (!"spot".equals(mode)) dJumpHold = false;
         Vec3d goal;
         double arrive;
         double direct = 0;
@@ -7202,7 +7347,22 @@ public class RadiantAlertClient implements ClientModInitializer {
             dSearchUntil = 0;
             double dSpotNow = Math.hypot(base.x - scanExact.x, base.z - scanExact.z);
             double dSpotDy = Math.abs(scanExact.y - base.y);
-            if (dSpotNow < 6 && dSpotDy > 6.5) {                       // right under / over it, but too far up or down to pick it up
+            // The spot is above it and it cannot get up there: jump for it (about 2 blocks; the jump key is held until the mount leaves the
+            // ground), even if it cannot stay up. Only for this.
+            if (mount != null) {
+                if (dJumpHold && (!mount.isOnGround() || now - dJumpHoldStart > 2200)) {
+                    dJumpHold = false;
+                    dJumpCooldownUntil = now + 2500;
+                }
+                if (!dJumpHold && now >= dJumpCooldownUntil && dJumpTries < 8 && mount.isOnGround() && scanBarActive
+                        && dSpotNow < 5.5 && scanExact.y - base.y >= 2.5) {
+                    dJumpHold = true;
+                    dJumpHoldStart = now;
+                    dJumpTries++;
+                    autoLog(String.format("DOWSE jumping for the spot (try %d): it is %.1f blocks up, %.1f away", dJumpTries, scanExact.y - base.y, dSpotNow));
+                }
+            }
+            if (dSpotNow < 6 && dSpotDy > (dJumpTries < 8 && scanExact.y > base.y ? 8.5 : 6.5)) {          // right under / over it, but too far up or down to pick it up
                 if (dTooHighSince == 0) dTooHighSince = now;
                 else if (now - dTooHighSince > 2500) {
                     dowseIgnoreSpot(client, "it is " + Math.round(dSpotDy) + " blocks " + (scanExact.y > base.y ? "above" : "below") + " me");
@@ -7216,6 +7376,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 dSpotRadius = 3;
                 dSpotGiveUps = 0;
                 dSpotCloser = 0;
+                dJumpTries = 0;
+                dJumpHold = false;
                 dSpotBestRoute = 1e9;
                 dSpotBestDist = dSpotNow;
                 dSpotBestAt = now;
@@ -7689,7 +7851,7 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         int result = 0;
         boolean direct = directRadius > 0 && toGoal < directRadius;
-        if (direct && client.world != null) {                          // never straight at the goal across water
+        if (direct && client.world != null && rewardState != 2 && rewardState != 3) {      // never straight at the goal across water (Zygarde Cells / Cores excepted)
             float toGoalYaw = (float) Math.toDegrees(Math.atan2(-(goal.x - base.x), goal.z - base.z));
             if (!wetAtFeet(client.world, base) && wetDistance(client.world, base, toGoalYaw, Math.min(toGoal, 14.0)) > 0) direct = false;
         }
@@ -7873,6 +8035,25 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         // the camera: toward the point ahead on the route, at a limited turning speed
         float desiredYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0f;
+        boolean waterMatters = rewardState != 2 && rewardState != 3;            // (for Zygarde Cells and Cores it goes into water: they are very valuable)
+        if (mount != null && client.world != null && !direct) {
+            // look ahead along the route for what has to be avoided (a step of two blocks or more, a wall, a tree, water): the cells it
+            // would go through are blocked and the route is planned again; and swerve around what is right ahead, without slowing down
+            double aimDist = Math.hypot(dx, dz);
+            double routeObs = blockedDistance(client.world, base, desiredYaw, Math.min(aimDist, 10.0), waterMatters);
+            long nowR = System.currentTimeMillis();
+            if (routeObs > 1.5 && nowR - dRouteBlockAt > 2000 && !dPath.isEmpty()) {
+                dRouteBlockAt = nowR;
+                double ang = Math.toRadians(desiredYaw);
+                dBlocked.add(BlockPos.asLong(MathHelper.floor(base.x - Math.sin(ang) * routeObs), MathHelper.floor(base.y + 0.05),
+                    MathHelper.floor(base.z + Math.cos(ang) * routeObs)));
+                dNeedReplan = true;
+                dReplanIn = 0;
+                autoLog(String.format("DOWSE something to avoid %.0f blocks ahead on the route - planning round it", routeObs));
+            }
+            double bps0 = Math.hypot(mount.getVelocity().x, mount.getVelocity().z) * 20.0;
+            desiredYaw += obstacleBias(client.world, base, mount.getYaw(), bps0, waterMatters);
+        }
         if (mount != null && !direct) desiredYaw += dowseSideBias(client, base, mount.getYaw());   // too close to something at the side: move across a bit
         if (mount != null) {                                           // the wanted heading is smoothed: turns start and end gently
             if (Float.isNaN(dYawFilt)) dYawFilt = desiredYaw;
@@ -7890,7 +8071,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
-        boolean forward = Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 10;     // keeps moving through a turn; never turns on the spot for long
+        // Only when it must get away from something or get to a dowsing spot does it stop and turn: otherwise it keeps its speed and
+        // takes a big turn.
+        boolean freeFlow = mount != null && !fleeing && !direct && !"spot".equals(dMode) && !"reward".equals(dMode);
+        boolean forward = freeFlow || Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 10;
         if (toGoal < 9 && Math.abs(err) > 60 && !fleeing) dOrbitTicks++;                // going round and round close to the goal (the turn is wider than the distance)
         else dOrbitTicks = Math.max(0, dOrbitTicks - 2);
         if (dOrbitTicks > 40) {
@@ -7930,8 +8114,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         // route, or when pointing the wrong way. Fleeing it keeps sprinting until the stamina is almost gone.
         boolean sprint = false;
         boolean running = fleeing;
-        if (mount != null && forward && Math.abs(err) < (running ? 60 : 35) && crossTrack < 6 && !mover.horizontalCollision
-            && cornerDist > (running ? 3.0 : 6.0) && (running || toGoal > 10)) {
+        boolean sprintOk = freeFlow
+            ? (Math.abs(err) < 120 && crossTrack < 8 && !mover.horizontalCollision)
+            : (Math.abs(err) < (running ? 60 : 35) && crossTrack < 6 && !mover.horizontalCollision && cornerDist > (running ? 3.0 : 6.0) && (running || toGoal > 10));
+        if (mount != null && forward && sprintOk) {
             double st = mountStamina;
             if (st >= 0 && System.currentTimeMillis() - mountStaminaAt < 15000) {
                 dSprinting = dSprinting ? st > (running ? 0.02 : 0.06) : st > (running ? 0.08 : 0.22);
@@ -7945,10 +8131,12 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         boolean jump = mover.isOnGround()
             && ((nextDy > 0.6 && nextHd < 2.5) || (mover.horizontalCollision && barely && forward && dCollideTicks < 1));
+        if (dJumpHold && mount != null) jump = true;                       // the charged jump for a dowsing spot: held until it leaves the ground
+        if (mount == null && mover.isTouchingWater()) jump = true;        // on foot in water (for a Zygarde Cell / Core): swim, do not sink
 
         // Look where it is going: water (or lava) ahead along its actual heading is not allowed. Slow down, and when it is close
         // stop, back off and plan another way. (Skipped when it already stands in water: it has to get out.)
-        if (client.world != null && !wetAtFeet(client.world, base)) {
+        if (client.world != null && waterMatters && !wetAtFeet(client.world, base)) {
             double bpsNow = Math.hypot(mover.getVelocity().x, mover.getVelocity().z) * 20.0;
             double wetD = wetDistance(client.world, base, bodyYaw, MathHelper.clamp(4.0 + bpsNow * 0.5, 4.0, 9.0));
             if (wetD > 0) {
@@ -7964,6 +8152,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         autoLog(String.format("DOWSE water ahead (%.0f blocks) - braking and planning another way", wetD));
                     }
                 }
+            }
+        }
+
+        if (mount != null && client.world != null && forward) {              // very close and still facing it: stop short (the swerve takes over)
+            double obsClose = blockedDistance(client.world, base, bodyYaw, 2.5, waterMatters);
+            if (obsClose > 0 && obsClose <= 2.0) {
+                forward = false;
+                sprint = false;
+                dSprinting = false;
             }
         }
 

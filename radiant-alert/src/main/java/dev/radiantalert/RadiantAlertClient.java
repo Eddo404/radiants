@@ -520,7 +520,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private final Map<UUID, PokemonEntity> dangerMons = new HashMap<>();   // wild Alphas / Paradox Pokémon that are not catch targets: they kill the rider
     private final Set<UUID> dangerSeen = new HashSet<>();
     private final Set<UUID> spoonHandled = new HashSet<>();
-    private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0;
+    private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
     private boolean dLastExhausted = false;                // the last route search ran out of squares to try: the goal cannot be reached
     private double dSpotBestDist = 1e9;
     private long dSpotBestAt = 0;
@@ -4720,8 +4720,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         double diff = leftScore - rightScore;
         if (leftScore > 0.7 && rightScore > 0.7 && Math.abs(diff) < 0.9) diff = 0;      // squeezed evenly from both sides: stay in the middle, ignore both
         if (Math.abs(diff) < 0.35) diff = 0;
-        double target = MathHelper.clamp(14.0 * diff, -20.0, 20.0);
-        dSideBias = dSideBias * 0.85 + target * 0.15;                                  // smoothed, so it never flicks left and right
+        double target = MathHelper.clamp(10.0 * diff, -12.0, 12.0);
+        dSideBias = dSideBias * 0.9 + target * 0.1;                                  // smoothed, so it never flicks left and right
         return (float) dSideBias;
     }
 
@@ -6715,6 +6715,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         dowseSpotWaitSince = 0;
         dFrozenWindows = 0;
         dRemountTrigger = false;
+        dOrbitTicks = 0;
     }
 
     /**
@@ -7536,7 +7537,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                 if (lockRoute && !dNeedReplan) return 1;
                 havePath = false;
             } else {
-                double rem = crossTrack > 2.5 ? 3.0 : 5.0;
+                Entity speedOf = mount != null ? mount : player;
+                double bps = Math.hypot(speedOf.getVelocity().x, speedOf.getVelocity().z) * 20.0;          // blocks per second
+                double rem = MathHelper.clamp(4.5 + bps * 0.7, 5.0, 10.0);                                  // the faster, the further ahead it aims
+                if (crossTrack > 2.5) rem *= 0.6;
                 double cx = bestProj[0];
                 double cz = bestProj[1];
                 tx = cx;
@@ -7644,15 +7648,27 @@ public class RadiantAlertClient implements ClientModInitializer {
         // the camera: toward the point ahead on the route, at a limited turning speed
         float desiredYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0f;
         if (mount != null && !direct) desiredYaw += dowseSideBias(client, base, mount.getYaw());   // too close to something at the side: move across a bit
-        float curYaw = player.getYaw();
-        float delta = MathHelper.wrapDegrees(desiredYaw - curYaw);
-        player.setYaw(curYaw + MathHelper.clamp(delta * 0.3f, -5.0f, 5.0f));
-        player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
+        // The camera steers the mount, but it never gets far ahead of the mount's own heading (40 degrees, 30 while sprinting) and it
+        // turns gently (3 degrees a tick at most): the mount takes wide, smooth turns instead of spinning round its aim point.
+        float curYaw = player.getYaw();
+        float camTarget = mount != null ? bodyYaw + MathHelper.clamp(err, dSprinting ? -30.0f : -40.0f, dSprinting ? 30.0f : 40.0f) : desiredYaw;
+        float delta = MathHelper.wrapDegrees(camTarget - curYaw);
+        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.2f : 0.3f), mount != null ? -3.0f : -5.0f, mount != null ? 3.0f : 5.0f));
+        player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
         boolean forward = Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 10;     // keeps moving through a turn; never turns on the spot for long
+        if (toGoal < 9 && Math.abs(err) > 60 && !fleeing) dOrbitTicks++;                // going round and round close to the goal (the turn is wider than the distance)
+        else dOrbitTicks = Math.max(0, dOrbitTicks - 2);
+        if (dOrbitTicks > 40) {
+            dOrbitTicks = 0;
+            autoLog(String.format("DOWSE going round the goal at %.1f, %.1f - counting it as arrived", base.x, base.z));
+            dPath = List.of();
+            if (dNextPath == null && !lockRoute) releaseKeys(client);
+            return 1;
+        }
 
         Entity mover = mount != null ? mount : player;
         Vec3d vel = mover.getVelocity();
@@ -7683,7 +7699,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         // route, or when pointing the wrong way. Fleeing it keeps sprinting until the stamina is almost gone.
         boolean sprint = false;
         boolean running = fleeing;
-        if (mount != null && forward && Math.abs(err) < (running ? 70 : 55) && crossTrack < 6 && !mover.horizontalCollision && cornerDist > (running ? 2.5 : 3.5)) {
+        if (mount != null && forward && Math.abs(err) < (running ? 60 : 35) && crossTrack < 6 && !mover.horizontalCollision
+            && cornerDist > (running ? 3.0 : 6.0) && (running || toGoal > 10)) {
             double st = mountStamina;
             if (st >= 0 && System.currentTimeMillis() - mountStaminaAt < 15000) {
                 dSprinting = dSprinting ? st > (running ? 0.02 : 0.06) : st > (running ? 0.08 : 0.22);

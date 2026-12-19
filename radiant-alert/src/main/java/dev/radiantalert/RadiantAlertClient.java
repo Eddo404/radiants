@@ -521,7 +521,10 @@ public class RadiantAlertClient implements ClientModInitializer {
     private final Set<UUID> dangerSeen = new HashSet<>();
     private final Set<UUID> spoonHandled = new HashSet<>();
     private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
-    private long dTooHighSince = 0, userPausedUntil = 0;
+    private long dTooHighSince = 0, userPausedUntil = 0, dWetLogAt = 0;
+    private double dWinTravel = 0, dLongTravel = 0, dSpotBestRoute = 1e9;      // distances actually ridden (not just how far from the start)
+    private Vec3d dTravelPrev = null;
+    private int dLongFwd = 0, dLongTicks = 0, dEscapeFromStrikes = 0, dSpotCloser = 0;
     private volatile boolean dIgnoreNow = false;          // the server said the spot is claimed
     private float dYawFilt = Float.NaN;                    // the heading it wants, smoothed so turns start and end gently
     private String homeWhy = "";
@@ -4066,8 +4069,13 @@ public class RadiantAlertClient implements ClientModInitializer {
     /** The dowsing particle itself: this is the actual spawn spot. With two spots about, each is remembered; the closest is used. */
     private void scanDowsing(MinecraftClient client, double[] pos, long now) {
         if (pos == null) return;
-        String key = Math.round(pos[0]) + "," + Math.round(pos[1]) + "," + Math.round(pos[2]);
-        boolean isNew = !scanExacts.containsKey(key);
+        String key = null;
+        for (Map.Entry<String, double[]> en : scanExacts.entrySet()) {            // the particle's position jitters a little: still the same spot
+            double[] ex = en.getValue();
+            if (Math.hypot(ex[0] - pos[0], ex[2] - pos[2]) < 2.5 && Math.abs(ex[1] - pos[1]) < 4) { key = en.getKey(); break; }
+        }
+        boolean isNew = key == null;
+        if (key == null) key = Math.round(pos[0]) + "," + Math.round(pos[1]) + "," + Math.round(pos[2]);
         scanExacts.put(key, new double[]{pos[0], pos[1], pos[2], now});
         Vec3d spot = new Vec3d(pos[0], pos[1], pos[2]);
         String dist = client.player == null ? "" : String.format(" (%.1f blocks away)", client.player.getPos().distanceTo(spot));
@@ -4083,7 +4091,6 @@ public class RadiantAlertClient implements ClientModInitializer {
                         Math.hypot(smp[0] - spot.x, smp[1] - spot.z)));
                 }
             }
-            scanSay(client, "Spawn spot found: " + xyz(spot) + dist + ". It is shown above your hotbar.");
         }
         scanPickExact(client, now);
     }
@@ -6368,8 +6375,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     // A little after a spot is collected the server says "x Zygarde Cells have appeared!" (stand near the spot, hold the Zygarde Cube
     // and right-click every cell) or "A Blue / Red Zygarde Core has appeared! Catch it!" (a real Pokémon: throw balls at it).
 
-    private static final long REWARD_WAIT_MS = 150_000L;       // how long to wait at the spot for the first message
-    private static final long REWARD_MORE_MS = 45_000L;        // and for more (more cells, another Core) after each reward
+    private static final long REWARD_WAIT_MS = 5_000L;         // how long to wait at the spot for the first message
+    private static final long REWARD_MORE_MS = 5_000L;         // and for more (more cells, another Core) after each reward
     private int rewardState = 0;                               // 0 none, 1 waiting for a message, 2 collecting cells, 3 catching Cores
     private long rewardStateAt = 0, rewardSpotAt = 0, rewardNextAt = 0, rewardWaitMs = REWARD_WAIT_MS;
     private Vec3d rewardSpot = null;
@@ -6664,6 +6671,33 @@ public class RadiantAlertClient implements ClientModInitializer {
         return false;
     }
 
+    /** Water or lava in the square at the mount's feet (or just below)? */
+    private static boolean wetAtFeet(ClientWorld world, Vec3d at) {
+        int x = MathHelper.floor(at.x), z = MathHelper.floor(at.z), y = MathHelper.floor(at.y + 0.05);
+        return !world.getFluidState(new BlockPos(x, y, z)).isEmpty() || !world.getFluidState(new BlockPos(x, y - 1, z)).isEmpty();
+    }
+
+    /**
+     * How far ahead (blocks) along the heading is there water or lava - checking the squares at the mount's sides as well, and the
+     * ground in front, a step down included? -1 if nothing wet is within reach.
+     */
+    private static double wetDistance(ClientWorld world, Vec3d from, float yawDeg, double reach) {
+        double rad = Math.toRadians(yawDeg);
+        double fx = -Math.sin(rad), fz = Math.cos(rad);
+        double px = -fz, pz = fx;                                  // sideways
+        int y0 = MathHelper.floor(from.y + 0.05);
+        for (double d = 1.0; d <= reach; d += 1.0) {
+            for (double side : new double[]{0.0, -1.0, 1.0}) {
+                int x = MathHelper.floor(from.x + fx * d + px * side);
+                int z = MathHelper.floor(from.z + fz * d + pz * side);
+                for (int dy = -2; dy <= 0; dy++) {
+                    if (!world.getFluidState(new BlockPos(x, y0 + dy, z)).isEmpty()) return d;
+                }
+            }
+        }
+        return -1;
+    }
+
     private boolean isIgnoredSpot(double x, double z) {
         long now = System.currentTimeMillis();
         dIgnoredSpots.removeIf(e -> e.length > 2 && e[2] < now);                  // (only for 3 minutes: a spot can come back at the same place)
@@ -6865,7 +6899,6 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
         autoLog("DOWSE trapped: " + why + " - starting the hunt over from here");
-        discordUpdate("Restarted the hunt from where it stood (" + why + ").");
         dowseStarted = false;                                        // a clean start, like /radiantalert areazero
         resetDowseDeep();
         homeCooldownUntil = nowT + 1500;
@@ -6928,7 +6961,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (dEscapeTrigger) {
             dEscapeTrigger = false;
             if (mount != null && now - dEscapeEndedAt > 6000) {
-                if (inDepression(client, base)) {                    // stuck AND lower than the ground all round: a hole
+                if (inDepression(client, base) || dEscapeFromStrikes >= 4) {        // stuck AND lower than the ground all round (a hole), or stuck again and again
                     startEscape(client, base, now);
                     return;
                 }
@@ -6941,6 +6974,16 @@ public class RadiantAlertClient implements ClientModInitializer {
         float yawNow = player.getYaw();
         dWinYaw += Math.abs(MathHelper.wrapDegrees(yawNow - dLastYaw));
         dLastYaw = yawNow;
+        if (dTravelPrev != null) {                                     // how far it has really gone (circles count, standing and spinning does not)
+            double step = Math.hypot(base.x - dTravelPrev.x, base.z - dTravelPrev.z);
+            if (step < 20) {
+                dWinTravel += step;
+                dLongTravel += step;
+            }
+        }
+        dTravelPrev = base;
+        dLongTicks++;
+        if (dFwdPressed) dLongFwd++;
         if (dWinPos == null) {
             dWinPos = base;
             dWinStart = now;
@@ -6948,10 +6991,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         if (now - dWinStart >= 6000) {
             double moved = Math.hypot(base.x - dWinPos.x, base.z - dWinPos.z);
-            boolean spinning = dWinYaw > 450 && moved < 6;        // turned more than a turn and a quarter in 6 s without getting anywhere
+            boolean spinning = dWinYaw > 450 && moved < 6 && dWinTravel < 14;     // turned a turn and a quarter in 6 s without really going anywhere
             dWinPos = base;
             dWinStart = now;
             dWinYaw = 0;
+            dWinTravel = 0;
             if (spinning) {
                 dowseTrapWarp(client, "spinning round in a small space");
                 return;
@@ -6964,9 +7008,14 @@ public class RadiantAlertClient implements ClientModInitializer {
         if (now - dLongStart >= 40000) {
             double moved = Math.hypot(base.x - dLongPos.x, base.z - dLongPos.z);
             boolean waiting = dNoRouteSince != 0 || "spot".equals(dMode) || "search".equals(dMode) || "flee".equals(dMode) || "still".equals(dMode) || "reward".equals(dMode);
+            boolean pushing = dLongFwd * 2 >= dLongTicks;                      // it was trying to move most of the time
+            double travelled = dLongTravel;
             dLongPos = base;
             dLongStart = now;
-            if (moved < 20 && !waiting) {
+            dLongTravel = 0;
+            dLongFwd = 0;
+            dLongTicks = 0;
+            if (moved < 20 && travelled < 30 && pushing && !waiting) {        // pushing for 40 s and gone less than 30 blocks in all
                 dowseTrapWarp(client, "getting nowhere in a small space");
                 return;
             }
@@ -7166,17 +7215,20 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (dowseGoal == null || dowseGoal.distanceTo(scanExact) > 3) {      // a new spot
                 dSpotRadius = 3;
                 dSpotGiveUps = 0;
+                dSpotCloser = 0;
+                dSpotBestRoute = 1e9;
                 dSpotBestDist = dSpotNow;
                 dSpotBestAt = now;
                 dowseGoal = scanExact;
                 dPlanGoal = null;
                 dPath = List.of();
                 dReplanIn = 0;
-            } else if (dSpotNow < dSpotBestDist - 4) {
-                dSpotBestDist = dSpotNow;
+            } else if (dSpotNow < dSpotBestDist - 4 || (!dPath.isEmpty() && remainingRoute() < dSpotBestRoute - 4)) {
+                if (dSpotNow < dSpotBestDist) dSpotBestDist = dSpotNow;                   // (getting closer along the route counts too: a detour is fine)
+                if (!dPath.isEmpty()) dSpotBestRoute = Math.min(dSpotBestRoute, remainingRoute());
                 dSpotBestAt = now;
-            } else if (now - dSpotBestAt > 45000 && dSpotNow > 9) {              // not getting any closer for a long time
-                dowseIgnoreSpot(client, "no closer to it after 45 s");
+            } else if (now - dSpotBestAt > 75000 && dSpotNow > 9) {              // not getting any closer, by line or by route, for a long time
+                dowseIgnoreSpot(client, "no closer to it after 75 s");
                 return;
             }
             goal = dowseGoal;
@@ -7392,10 +7444,16 @@ public class RadiantAlertClient implements ClientModInitializer {
                     }
                 } else {                                                     // at the spot: the pickup happens by itself
                     if (dowseSpotWaitSince == 0) dowseSpotWaitSince = now;
-                    if (now - dowseSpotWaitSince > 15000) {                                  // it would have been picked up by now: give it up for good
+                    if (now - dowseSpotWaitSince > 8000) {                                   // it would have been picked up by now
                         dowseSpotWaitSince = 0;
-                        dowseIgnoreSpot(client, "waited 15 s at it and nothing happened");
-                        return;
+                        double hNow = Math.hypot(base.x - goal.x, base.z - goal.z);
+                        if (hNow > 4.5 && ++dSpotCloser <= 2) {                              // not really there yet: get closer first
+                            dDirectUntil = now + 8000;
+                            autoLog(String.format("DOWSE not picked up and still %.1f blocks away - getting closer", hNow));
+                        } else {
+                            dowseIgnoreSpot(client, "waited at it and nothing happened");
+                            return;
+                        }
                     }
                 }
             }
@@ -7404,11 +7462,17 @@ public class RadiantAlertClient implements ClientModInitializer {
                 if ("spot".equals(mode)) {                            // no complete route that close: allow ending a little further away (up to 6 blocks)
                     if (dSpotRadius < 6) {
                         dSpotRadius++;
-                    } else if (dLastExhausted || ++dSpotGiveUps >= 2) {   // every square that can be reached was tried, or it failed twice
-                        dowseIgnoreSpot(client, dLastExhausted ? "out of reach or across water" : "no route found");
-                        return;
                     } else {
-                        dDirectUntil = now + 6000;                        // once more, straight at it
+                        // The planner cannot find a way, but it is careful: only give up when water is in the way, or after riding straight
+                        // at it three times (12 s each) did not get it there.
+                        dSpotGiveUps++;
+                        float toSpot = (float) Math.toDegrees(Math.atan2(-(goal.x - base.x), goal.z - base.z));
+                        boolean waterBetween = client.world != null && wetDistance(client.world, base, toSpot, Math.min(Math.hypot(goal.x - base.x, goal.z - base.z), 40.0)) > 0;
+                        if ((dLastExhausted && waterBetween) || dSpotGiveUps >= 3) {
+                            dowseIgnoreSpot(client, waterBetween ? "across water" : "no way to it found");
+                            return;
+                        }
+                        dDirectUntil = now + 12000;                       // straight at it (never through water)
                     }
                 }
                 if (!"spot".equals(mode) && !"bar".equals(mode) && !"search".equals(mode)) {
@@ -7625,6 +7689,10 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         int result = 0;
         boolean direct = directRadius > 0 && toGoal < directRadius;
+        if (direct && client.world != null) {                          // never straight at the goal across water
+            float toGoalYaw = (float) Math.toDegrees(Math.atan2(-(goal.x - base.x), goal.z - base.z));
+            if (!wetAtFeet(client.world, base) && wetDistance(client.world, base, toGoalYaw, Math.min(toGoal, 14.0)) > 0) direct = false;
+        }
         if (direct) {
             dPath = List.of();
             dPathIndex = 0;
@@ -7789,7 +7857,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dMarginBonus = 1;
                     dMarginBonusUntil = System.currentTimeMillis() + 90000;
                 }
-                if (dStuckStrikes >= 3 && mount != null) dEscapeTrigger = true;      // still stuck: it may be in a hole
+                if (dStuckStrikes >= 3 && mount != null) {                          // still stuck: it may be in a hole, or boxed in
+                    dEscapeTrigger = true;
+                    dEscapeFromStrikes = dStuckStrikes;
+                }
                 if (dStuckStrikes % 2 == 0) dBackTicks = 30;
                 if (dStuckStrikes >= 6) {
                     dStuckStrikes = 0;
@@ -7874,6 +7945,27 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         boolean jump = mover.isOnGround()
             && ((nextDy > 0.6 && nextHd < 2.5) || (mover.horizontalCollision && barely && forward && dCollideTicks < 1));
+
+        // Look where it is going: water (or lava) ahead along its actual heading is not allowed. Slow down, and when it is close
+        // stop, back off and plan another way. (Skipped when it already stands in water: it has to get out.)
+        if (client.world != null && !wetAtFeet(client.world, base)) {
+            double bpsNow = Math.hypot(mover.getVelocity().x, mover.getVelocity().z) * 20.0;
+            double wetD = wetDistance(client.world, base, bodyYaw, MathHelper.clamp(4.0 + bpsNow * 0.5, 4.0, 9.0));
+            if (wetD > 0) {
+                sprint = false;
+                dSprinting = false;
+                if (wetD <= Math.max(3.0, bpsNow * 0.45)) {
+                    forward = false;
+                    if (dBackTicks == 0) dBackTicks = 12;
+                    dNeedReplan = true;
+                    dReplanIn = 0;
+                    if (System.currentTimeMillis() - dWetLogAt > 3000) {
+                        dWetLogAt = System.currentTimeMillis();
+                        autoLog(String.format("DOWSE water ahead (%.0f blocks) - braking and planning another way", wetD));
+                    }
+                }
+            }
+        }
 
         dFwdPressed = forward;
         client.options.forwardKey.setPressed(forward);

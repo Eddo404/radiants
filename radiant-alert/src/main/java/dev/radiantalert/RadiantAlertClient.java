@@ -126,7 +126,7 @@ import java.util.stream.Stream;
  *  (while any automatic feature is on: /feed when hunger is low, /healpokemon when a Pokémon has fainted)
  *  /radiantalert wt           wonder trades one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes; again to stop;
  *                             /radiantalert wt test tries the whole thing once but does NOT click the tick
- *  /radiantalert mention <user id>  that Discord user is @-ed when a shiny / radiant Zygarde spawns
+ *  /radiantalert mention <user id>  that Discord user is @-ed when a shiny / radiant Pokémon spawns or Zygarde Cells / Cores appear
  *  /radiantalert update <channel id>  reports Zygarde Cells / Cores (and their catches) to that Discord channel through the bot;
  *                             /radiantalert update off stops, /radiantalert update alone: status or on again with the saved channel
  *  /radiantalert discord <token>  starts the Discord bot (balcheck [name], baltop) and remembers the token;
@@ -524,9 +524,11 @@ public class RadiantAlertClient implements ClientModInitializer {
     private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
     private long dTooHighSince = 0, userPausedUntil = 0, dWetLogAt = 0, dJumpHoldStart = 0, dJumpCooldownUntil = 0, dRouteBlockAt = 0;
     private boolean dJumpHold = false;                     // holding the jump key (the charged jump) to reach a dowsing spot
+    private long dRouteScanOffUntil = 0, dRouteScanWindow = 0;
+    private int dRouteScanHits = 0;
     private int dJumpTries = 0;
     private float dObsBias = 0;                           // swerve (degrees) away from something ahead
-    private String mentionId = "";                        // /radiantalert mention: who is @-ed when a shiny / radiant Zygarde spawns
+    private String mentionId = "";                        // /radiantalert mention: who is @-ed when a shiny / radiant spawns or Zygarde Cells / Cores appear
     private double dWinTravel = 0, dLongTravel = 0, dSpotBestRoute = 1e9;      // distances actually ridden (not just how far from the start)
     private Vec3d dTravelPrev = null;
     private int dLongFwd = 0, dLongTicks = 0, dEscapeFromStrikes = 0, dSpotCloser = 0;
@@ -1167,9 +1169,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                     e.getBlockX(), e.getBlockY(), e.getBlockZ(), dist)).formatted(Formatting.GRAY));
         client.player.sendMessage(msg, false);
         client.player.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 1.5f);
-        String ping = !mentionId.isEmpty() && e.getPokemon().getSpecies().getName().toLowerCase(Locale.ROOT).contains("zygarde") ? "<@" + mentionId + "> " : "";
-        discordUpdate(ping + "A " + String.join(" + ", tags) + " " + e.getPokemon().getSpecies().getName() + " spawned at "
-            + e.getBlockX() + ", " + e.getBlockY() + ", " + e.getBlockZ() + " (" + dist + " blocks away)!");
+        discordUpdate("A " + String.join(" + ", tags) + " " + e.getPokemon().getSpecies().getName() + " spawned at "
+            + e.getBlockX() + ", " + e.getBlockY() + ", " + e.getBlockZ() + " (" + dist + " blocks away)!", true);
     }
 
     private static String entityId(Entity entity) {
@@ -1326,12 +1327,12 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (lower.contains("core")) {                                   // "<icon> A Blue / Red Zygarde Core has appeared! Catch it!"
                 String color = lower.contains("blue") ? "Blue" : lower.contains("red") ? "Red" : "";
                 rewardQueue.add("core:" + color);
-                discordUpdate("A " + (color.isEmpty() ? "" : color + " ") + "Zygarde Core has spawned!");
+                discordUpdate("A " + (color.isEmpty() ? "" : color + " ") + "Zygarde Core has spawned!", true);
             } else if (lower.contains("cell")) {                            // "x Zygarde Cells have appeared!"
                 java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+)").matcher(lower);
                 int n = m.find() ? Integer.parseInt(m.group(1)) : 0;
                 rewardQueue.add("cells:" + n);
-                discordUpdate("Zygarde Cells have spawned" + (n > 0 ? " (" + n + ")" : "") + "!");
+                discordUpdate("Zygarde Cells have spawned" + (n > 0 ? " (" + n + ")" : "") + "!", true);
             }
             autoLog("REWARD message: " + text);
         }
@@ -5406,8 +5407,8 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
         if (a.isEmpty()) {
-            say(client, mentionId.isEmpty() ? "Usage: /radiantalert mention <Discord user ID> - that person is @-ed in the Discord update when a shiny or radiant Zygarde spawns."
-                : "When a shiny or radiant Zygarde spawns, user " + mentionId + " is @-ed. /radiantalert mention off stops it.");
+            say(client, mentionId.isEmpty() ? "Usage: /radiantalert mention <Discord user ID> - that person is @-ed in the Discord update when a shiny or radiant Pokémon spawns, or Zygarde Cells / Cores appear."
+                : "When a shiny or radiant Pokémon spawns, or Zygarde Cells / Cores, user " + mentionId + " is @-ed. /radiantalert mention off stops it.");
             return;
         }
         if (!a.matches("\\d{15,25}")) {
@@ -5420,7 +5421,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         } catch (IOException e) {
             LOG.warn("RadiantAlert: could not save the mention", e);
         }
-        say(client, "User " + a + " will be @-ed in the Discord update when a shiny or radiant Zygarde spawns (needs /radiantalert update and the bot).");
+        say(client, "User " + a + " will be @-ed in the Discord update when a shiny or radiant Pokémon spawns, or Zygarde Cells / Cores (needs /radiantalert update and the bot).");
     }
 
     /** /radiantalert update <channel id>: the channel the events are sent to ("off" stops; with nothing: status, or on again with the saved channel). */
@@ -5458,6 +5459,11 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     /** Sends an event to the update channel (needs the bot to be running); never blocks the game. */
     private void discordUpdate(String text) {
+        discordUpdate(text, false);
+    }
+
+    /** With mention = true the message also @-s the person set with /radiantalert mention (if there is one). */
+    private void discordUpdate(String text, boolean mention) {
         if (!updateEnabled || updateChannel.isEmpty()) return;
         DiscordBot b = discordBot;
         if (b == null || b.stopped) {
@@ -5465,7 +5471,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
         final String channel = updateChannel;
-        final String msg = "[" + MinecraftClient.getInstance().getSession().getUsername() + "] " + text;
+        final String msg = (mention && !mentionId.isEmpty() ? "<@" + mentionId + "> " : "") + "[" + MinecraftClient.getInstance().getSession().getUsername() + "] " + text;
         discordWork.execute(() -> {
             try {
                 b.send(channel, msg);
@@ -5579,6 +5585,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         volatile int generation = 0;
         volatile String botName = "";
         volatile boolean ready = false;
+        boolean announcedStart = false;
         int msgCount = 0, lostCount = 0;
         private CompletableFuture<?> sendChain = CompletableFuture.completedFuture(null);   // one send at a time (the socket allows no more)
         ScheduledFuture<?> heartbeat;
@@ -5772,6 +5779,12 @@ public class RadiantAlertClient implements ClientModInitializer {
                 lostCount = 0;
                 if (d.has("user") && d.get("user").isJsonObject()) botName = userName(d.getAsJsonObject("user"));
                 discordNotice("Logged in as " + botName + ". It answers balcheck [name] and baltop.");
+                if (!announcedStart) {
+                    announcedStart = true;
+                    discordUpdate(mentionId.isEmpty()
+                        ? "The Discord bot has started. No one is set to be mentioned yet (/radiantalert mention <user id>)."
+                        : "The Discord bot has started. Mentioning <@" + mentionId + "> for shiny and radiant spawns and Zygarde Cells / Cores.");
+                }
             } else if (t.equals("MESSAGE_CREATE")) {
                 onMessage(d);
             }
@@ -6184,7 +6197,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private volatile long mountStaminaAt = 0;
     private int staminaLogs = 0;
     /** How much room a ridden Ursaluna needs (the size read from the entity was not reliable): free blocks each side / above the ground. */
-    private static final int RIDE_MARGIN = 1, RIDE_HEIGHT = 3;
+    private static final int RIDE_MARGIN = 2, RIDE_HEIGHT = 4;
     private final Set<Long> dBlocked = new HashSet<>();
 
     private static boolean inAreaZero(MinecraftClient client) {
@@ -6764,28 +6777,73 @@ public class RadiantAlertClient implements ClientModInitializer {
         double fx = -Math.sin(rad), fz = Math.cos(rad);
         double px = -fz, pz = fx;
         int y0 = MathHelper.floor(from.y + 0.05);
-        double[] sides = {0.0, -1.1, 1.1};
-        int[] prev = {y0, y0, y0};
+        double[] sides = {0.0, -0.9, 0.9, -1.8, 1.8};              // the mount is wide and swings wider in a turn: five lines across
+        int[] prev = new int[sides.length];
+        java.util.Arrays.fill(prev, y0);
         for (double d = 1.0; d <= reach; d += 0.5) {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < sides.length; i++) {
                 int x = MathHelper.floor(from.x + fx * d + px * sides[i]);
                 int z = MathHelper.floor(from.z + fz * d + pz * sides[i]);
-                int g = Integer.MIN_VALUE;                              // where the feet would be in this column: standing room of 3, ground under it
+                int g = Integer.MIN_VALUE;                              // where the feet would be in this column: ground under it, and 4 free above
                 for (int y = prev[i] - 3; y <= prev[i] + 3; y++) {
-                    if (solidish(world, x, y - 1, z) && !solidish(world, x, y, z) && !solidish(world, x, y + 1, z) && !solidish(world, x, y + 2, z)) {
+                    if (solidish(world, x, y - 1, z) && !solidish(world, x, y, z) && !solidish(world, x, y + 1, z)
+                            && !solidish(world, x, y + 2, z) && !solidish(world, x, y + 3, z)) {
                         g = y;
                         break;
                     }
                 }
                 if (g == Integer.MIN_VALUE) {
-                    if (solidish(world, x, prev[i], z) || solidish(world, x, prev[i] + 1, z)) return d;      // solid where its body goes
-                    continue;                                                                                // a drop: not an obstacle here
+                    // no room to stand: if there is something solid where its body goes (a wall, a tree, a floating block, a roof) it is an
+                    // obstacle; if there is only a drop it is not
+                    if (solidish(world, x, prev[i], z) || solidish(world, x, prev[i] + 1, z) || solidish(world, x, prev[i] + 2, z)
+                            || solidish(world, x, prev[i] + 3, z)) return d;
+                    continue;
                 }
                 if (g - prev[i] >= 2) return d;                                                               // a step of two blocks or more
                 prev[i] = g;
             }
         }
         return -1;
+    }
+
+    /**
+     * Walks along the planned route ahead (about 30 blocks of it, not just straight on) and checks a corridor round it for anything the
+     * mount cannot go through: {distance along the route, x, y, z of the route there}, or null if it is clear.
+     */
+    private double[] routeObstacle(ClientWorld world, Vec3d base, boolean waterCounts) {
+        if (dPath.isEmpty()) return null;
+        double halfW = Math.max(1.5, dNavMargin + 0.4);
+        double[] sides = {0.0, -halfW * 0.5, halfW * 0.5, -halfW, halfW};
+        double along = 0;
+        Vec3d prev = base;
+        int start = Math.max(0, Math.min(dPathIndex, dPath.size() - 1));
+        for (int i = start; i < dPath.size() && along < 30; i++) {
+            BlockPos n = dPath.get(i);
+            Vec3d np = new Vec3d(n.getX() + 0.5, n.getY(), n.getZ() + 0.5);
+            double seg = Math.hypot(np.x - prev.x, np.z - prev.z);
+            if (seg < 0.05) {
+                prev = np;
+                continue;
+            }
+            double ux = (np.x - prev.x) / seg, uz = (np.z - prev.z) / seg;
+            double px = -uz, pz = ux;
+            for (double t = 0.4; t <= seg; t += 0.6) {
+                double cx = prev.x + ux * t, cz = prev.z + uz * t;
+                int y = n.getY();
+                for (double side : sides) {
+                    int x = MathHelper.floor(cx + px * side), z = MathHelper.floor(cz + pz * side);
+                    if (solidish(world, x, y + 1, z) || solidish(world, x, y + 2, z) || solidish(world, x, y + 3, z)) {
+                        return new double[]{along + t, cx, y, cz};
+                    }
+                    if (waterCounts && (!world.getFluidState(new BlockPos(x, y, z)).isEmpty() || !world.getFluidState(new BlockPos(x, y - 1, z)).isEmpty())) {
+                        return new double[]{along + t, cx, y, cz};
+                    }
+                }
+            }
+            along += seg;
+            prev = np;
+        }
+        return null;
     }
 
     /** The nearest of water / lava and obstacles ahead (-1 = clear). */
@@ -6799,15 +6857,21 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     /** Swerve away from what is ahead (toward the freer side) without slowing down; it eases off again once the way is clear. */
     private float obstacleBias(ClientWorld world, Vec3d base, float headYaw, double bps, boolean waterCounts) {
-        double reach = MathHelper.clamp(4.0 + bps * 0.7, 5.0, 12.0);
+        double reach = MathHelper.clamp(6.0 + bps * 1.0, 8.0, 18.0);        // further ahead the faster it goes: time to turn gently
         if (blockedDistance(world, base, headYaw, reach, waterCounts) > 0) {
-            double l = blockedDistance(world, base, headYaw - 40, reach, waterCounts);
-            double r = blockedDistance(world, base, headYaw + 40, reach, waterCounts);
-            double lf = l < 0 ? reach + 1 : l;
-            double rf = r < 0 ? reach + 1 : r;
-            dObsBias = MathHelper.clamp(dObsBias + (rf >= lf ? 4.0f : -4.0f), -40.0f, 40.0f);
+            double best = -1;
+            float bestOff = 0;
+            for (float off : new float[]{-30, 30, -60, 60}) {                // which way is free for longest?
+                double d = blockedDistance(world, base, headYaw + off, reach, waterCounts);
+                double free = d < 0 ? reach + 1 : d;
+                if (free > best + 0.01) {
+                    best = free;
+                    bestOff = off;
+                }
+            }
+            dObsBias = MathHelper.clamp(dObsBias + Math.signum(bestOff) * 4.0f, -45.0f, 45.0f);
         } else {
-            dObsBias *= 0.88f;
+            dObsBias *= 0.9f;
         }
         return dObsBias;
     }
@@ -8040,16 +8104,36 @@ public class RadiantAlertClient implements ClientModInitializer {
             // look ahead along the route for what has to be avoided (a step of two blocks or more, a wall, a tree, water): the cells it
             // would go through are blocked and the route is planned again; and swerve around what is right ahead, without slowing down
             double aimDist = Math.hypot(dx, dz);
-            double routeObs = blockedDistance(client.world, base, desiredYaw, Math.min(aimDist, 10.0), waterMatters);
+            double routeObs = blockedDistance(client.world, base, desiredYaw, Math.min(aimDist, 16.0), waterMatters);
             long nowR = System.currentTimeMillis();
-            if (routeObs > 1.5 && nowR - dRouteBlockAt > 2000 && !dPath.isEmpty()) {
-                dRouteBlockAt = nowR;
-                double ang = Math.toRadians(desiredYaw);
-                dBlocked.add(BlockPos.asLong(MathHelper.floor(base.x - Math.sin(ang) * routeObs), MathHelper.floor(base.y + 0.05),
-                    MathHelper.floor(base.z + Math.cos(ang) * routeObs)));
-                dNeedReplan = true;
-                dReplanIn = 0;
-                autoLog(String.format("DOWSE something to avoid %.0f blocks ahead on the route - planning round it", routeObs));
+            double[] ahead = null;
+            if (dTicks % 3 == 0 && !dPath.isEmpty() && nowR >= dRouteScanOffUntil) ahead = routeObstacle(client.world, base, waterMatters);   // the whole route ahead
+            if (ahead != null || (routeObs > 1.5 && !dPath.isEmpty())) {
+                if (nowR - dRouteBlockAt > 1000) {
+                    dRouteBlockAt = nowR;
+                    double bx, by, bz, where;
+                    if (ahead != null) {
+                        bx = ahead[1];
+                        by = ahead[2];
+                        bz = ahead[3];
+                        where = ahead[0];
+                    } else {
+                        double ang = Math.toRadians(desiredYaw);
+                        bx = base.x - Math.sin(ang) * routeObs;
+                        by = base.y + 0.05;
+                        bz = base.z + Math.cos(ang) * routeObs;
+                        where = routeObs;
+                    }
+                    dBlocked.add(BlockPos.asLong(MathHelper.floor(bx), MathHelper.floor(by), MathHelper.floor(bz)));
+                    dNeedReplan = true;
+                    dReplanIn = 0;
+                    if (nowR - dRouteScanWindow > 20000) {
+                        dRouteScanWindow = nowR;
+                        dRouteScanHits = 0;
+                    }
+                    if (++dRouteScanHits > 8) dRouteScanOffUntil = nowR + 20000;     // it keeps finding things: leave it to the swerve for a while
+                    autoLog(String.format("DOWSE something to avoid %.0f blocks ahead on the route (%s) - planning round it", where, ahead != null ? "route scan" : "aim line"));
+                }
             }
             double bps0 = Math.hypot(mount.getVelocity().x, mount.getVelocity().z) * 20.0;
             desiredYaw += obstacleBias(client.world, base, mount.getYaw(), bps0, waterMatters);

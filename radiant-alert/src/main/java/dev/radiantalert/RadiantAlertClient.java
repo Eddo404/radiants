@@ -1299,10 +1299,6 @@ public class RadiantAlertClient implements ClientModInitializer {
         String lower = text.toLowerCase(Locale.ROOT);
         adCheckChat(text, lower);
         discordChatLine(text);
-        if (areaZeroMode && !text.startsWith("[RadiantAlert]") && lower.contains("claimed") && (lower.contains("spot") || lower.contains("dowsing"))) {
-            dIgnoreNow = true;                           // the server says the spot is already claimed: give it up
-            autoLog("SPOT claimed: " + text);
-        }
         if (areaZeroMode && !text.startsWith("[RadiantAlert]") && lower.contains("another party is fighting this pokemon")) {
             spoonHandled.clear();                       // the Paradox Pokémon is locked by someone else: ignore it, treat it as if there were no spoon
             autoLog("PARADOX locked by another party - ignoring it and keeping away from it: " + text);
@@ -3840,6 +3836,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         return -1;
     }
 
+    private long scanActiveSince = 0;
     private long scanStart = 0, scanLastSnapAt = 0, scanFoundAt = 0, scanTrendAt = 0, scanLastEstimateAt = 0, scanLastDowsingLogAt = 0, scanExactSeenAt = 0;
     private int scanLines = 0;
     private final Map<String, Long> scanLastLogged = new HashMap<>();      // main thread only
@@ -4115,10 +4112,56 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
+    /** The distances (blocks from its spot) that each bar level stands for, as measured: {from, to}. */
+    private static double[] barBand(double progress) {
+        if (progress >= 0.95) return new double[]{0, 3.5};
+        if (progress >= 0.75) return new double[]{3.5, 18};
+        if (progress >= 0.65) return new double[]{18, 36.7};
+        if (progress >= 0.55) return new double[]{36.7, 47.8};
+        if (progress >= 0.45) return new double[]{47.8, 55.5};
+        if (progress >= 0.35) return new double[]{55.5, 66};
+        if (progress >= 0.2) return new double[]{66, 77};
+        return new double[]{77, 98};
+    }
+
+    /** A bar went while its spot was still some way off: that spot has vanished. Forget the particle position that belongs to it. */
+    private void scanForgetSpotOfBar(MinecraftClient client, ScanBar bar, boolean wasActive, long now) {
+        double[] smp = bar.samples.isEmpty() ? null : bar.samples.get(bar.samples.size() - 1);   // {x, z, level, ...} where we last read it
+        double[] band = barBand(bar.progress);
+        double mid = (band[0] + band[1]) / 2;
+        double[] pick = null;
+        double pickScore = Double.MAX_VALUE;
+        for (double[] e : scanExacts.values()) {
+            boolean current = scanExact != null && Math.hypot(e[0] - scanExact.x, e[2] - scanExact.z) < 1.0;
+            double score = Double.MAX_VALUE;
+            if (wasActive && current) {
+                score = -1;                                                  // the one we were chasing
+            } else if (smp != null) {                                        // the one whose distance from where we read the bar fits its level
+                double d = Math.hypot(smp[0] - e[0], smp[1] - e[2]);
+                if (d >= band[0] - 8 && d <= band[1] + 8) score = Math.abs(d - mid);
+            }
+            if (score < pickScore) {
+                pickScore = score;
+                pick = e;
+            }
+        }
+        if (pick == null || pickScore == Double.MAX_VALUE) {
+            if (wasActive) scanExact = null;
+            return;
+        }
+        final double[] gone = pick;
+        dIgnoredSpots.add(new double[]{gone[0], gone[2], now + 180000});       // stale particles of it are not taken for a new spot
+        scanExacts.values().removeIf(e -> Math.hypot(e[0] - gone[0], e[2] - gone[2]) < 3);
+        autoLog("DOWSE the spot at " + xyz(new Vec3d(gone[0], gone[1], gone[2])) + " has vanished - forgetting it");
+        if (scanExact != null && Math.hypot(scanExact.x - gone[0], scanExact.z - gone[2]) < 3) scanExact = null;
+    }
+
     /** Several dowsing bars can exist at once (one per spot within range): only the closest one - the highest level - is used. */
     private void scanSelectActive() {
         ScanBar best = null;
-        if (scanActiveBar != null && scanActiveBar.dowsing && !scanActiveBar.ignored && scanBars.containsValue(scanActiveBar)) {
+        long nowSel = System.currentTimeMillis();
+        boolean settled = scanActiveBar != null && nowSel - scanActiveSince > 2500;       // (bars that appear together get a moment to show their real levels)
+        if (settled && scanActiveBar.dowsing && !scanActiveBar.ignored && scanBars.containsValue(scanActiveBar)) {
             best = scanActiveBar;                                     // already working on one: stay with it, even if another gets closer
         } else {
             for (ScanBar b : scanBars.values()) {
@@ -4127,6 +4170,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                         || (Math.abs(b.progress - best.progress) < 1e-9 && b.addedAt < best.addedAt)) best = b;
             }
         }
+        if (best != scanActiveBar) scanActiveSince = nowSel;
         scanActiveBar = best;
         if (best == null) {
             scanBarActive = false;
@@ -4166,17 +4210,29 @@ public class RadiantAlertClient implements ClientModInitializer {
             double life = (now - bar.addedAt) / 1000.0;
             scanBars.remove(id);
             if (!was) return;
-            boolean reached = wasActive && lastP >= 0.8;
+            // Reached: it went away close to the spot (level 0.8 or more = within about 18 blocks) - and, if a spawn spot is known,
+            // while we really are next to one. Any other bar that goes while it still showed more than the lowest level (the spot
+            // was within about 77 blocks) is a spot that has vanished: someone else took it, or it ran out. At the lowest level it
+            // is only that we went out of range (about 98 blocks from the spot).
+            Vec3d pp0 = client.player == null ? null : client.player.getPos();
+            boolean exactNear = false;
+            if (pp0 != null) {
+                for (double[] e : scanExacts.values()) {
+                    if (Math.hypot(pp0.x - e[0], pp0.z - e[2]) < 8 && Math.abs(pp0.y - e[1]) < 9) exactNear = true;
+                }
+            }
+            boolean reached = lastP >= 0.8 && (scanExacts.isEmpty() || exactNear);
+            boolean vanished = !reached && lastP > 0.15;
             scanLog(String.format("BAR %s removed after %.1fs %s", shortId, life,
-                reached ? "- you reached the spot" : wasActive ? "- you went out of range (about 98 blocks from the spot)" : "- not the closest bar"));
-            autoLog("DOWSE a bar is gone: " + (reached ? "reached the spot" : wasActive ? "out of range" : "another spot's bar (not the closest)"));
+                reached ? "- you reached the spot" : vanished ? "- its spot has vanished" : "- you went out of range (about 98 blocks from the spot)"));
+            autoLog("DOWSE a bar is gone: " + (reached ? "reached the spot" : vanished ? "the spot has vanished (taken by someone else?)" : "out of range")
+                + (wasActive ? "" : " [not the one we were following]"));
             if (reached) {
                 scanFoundAt = now;                                          // the spot is used up: forget its particle position(s)
-                if (client.player != null) {
-                    Vec3d pp = client.player.getPos();
-                    scanExacts.values().removeIf(e -> Math.hypot(pp.x - e[0], pp.z - e[2]) < 9);
-                }
+                if (pp0 != null) scanExacts.values().removeIf(e -> Math.hypot(pp0.x - e[0], pp0.z - e[2]) < 9);
                 scanSay(client, "The bar is gone - you've reached the spot.");
+            } else if (vanished) {
+                scanForgetSpotOfBar(client, bar, wasActive, now);
             }
             scanSelectActive();
             scanPickExact(client, now);
@@ -6609,6 +6665,8 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private boolean isIgnoredSpot(double x, double z) {
+        long now = System.currentTimeMillis();
+        dIgnoredSpots.removeIf(e -> e.length > 2 && e[2] < now);                  // (only for 3 minutes: a spot can come back at the same place)
         for (double[] e : dIgnoredSpots) {
             if (Math.hypot(x - e[0], z - e[1]) < 5) return true;
         }
@@ -6619,7 +6677,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     private void dowseIgnoreSpot(MinecraftClient client, String why) {
         Vec3d spot = scanExact;
         if (spot != null) {
-            dIgnoredSpots.add(new double[]{spot.x, spot.z});
+            dIgnoredSpots.add(new double[]{spot.x, spot.z, System.currentTimeMillis() + 180000});
             if (dIgnoredSpots.size() > 30) dIgnoredSpots.remove(0);
         }
         ScanBar bar = scanActiveBar;
@@ -6839,13 +6897,6 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
 
-        if (dIgnoreNow) {
-            dIgnoreNow = false;
-            if (scanExact != null || scanActiveBar != null) {
-                dowseIgnoreSpot(client, "the server says it is already claimed");
-                return;
-            }
-        }
         // the player is driving (a movement key is held): hands off for a few seconds, nothing is taken back
         if (userSteering(client)) {
             if (now >= userPausedUntil) autoLog("DOWSE the player is steering - hands off");
@@ -7884,6 +7935,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         long now = System.currentTimeMillis();
         if (now - lastHomeSentAt < 5000) return;        // already sent a moment ago
         lastHomeSentAt = now;
+        dIgnoredSpots.clear();                              // new place, new spots
         homeCooldownUntil = now + (areaZeroMode ? 5000 : HOME_COOLDOWN_MS);   // Area Zero: start again as soon as it has arrived
         String cmd = warpCommandNow();
         client.player.networkHandler.sendChatCommand(cmd);

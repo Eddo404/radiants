@@ -521,6 +521,10 @@ public class RadiantAlertClient implements ClientModInitializer {
     private final Set<UUID> dangerSeen = new HashSet<>();
     private final Set<UUID> spoonHandled = new HashSet<>();
     private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
+    private long dTooHighSince = 0, userPausedUntil = 0;
+    private volatile boolean dIgnoreNow = false;          // the server said the spot is claimed
+    private float dYawFilt = Float.NaN;                    // the heading it wants, smoothed so turns start and end gently
+    private String homeWhy = "";
     private boolean dLastExhausted = false;                // the last route search ran out of squares to try: the goal cannot be reached
     private double dSpotBestDist = 1e9;
     private long dSpotBestAt = 0;
@@ -866,7 +870,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                 } else if (areaZeroMode) {
                     autoLog("DEATH recovered - warping to /" + warpCommand() + " to start the hunt again");
                     say(client, "Respawned - warping to /" + warpCommand() + ", then Ursaluna and the hunt again.");
-                    sendWarpCenter(client);
+                    sendWarpCenter(client, "I died and respawned");
                 } else {
                     sendHome(client);
                 }
@@ -976,6 +980,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                 reviveScreen(client);
                 return;
             }
+            if (task == Task.DOWSE && areaZeroStill && !dowseNeedsToMove(client)) return;   // sitting still: menus are fine until it has to move
             releaseKeys(client);
             unblockScreen(client); // close chat / menus, or end a battle, that would stop us from moving
             return;
@@ -1144,6 +1149,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                     e.getBlockX(), e.getBlockY(), e.getBlockZ(), dist)).formatted(Formatting.GRAY));
         client.player.sendMessage(msg, false);
         client.player.playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0f, 1.5f);
+        discordUpdate("A " + String.join(" + ", tags) + " " + e.getPokemon().getSpecies().getName() + " spawned at "
+            + e.getBlockX() + ", " + e.getBlockY() + ", " + e.getBlockZ() + " (" + dist + " blocks away)!");
     }
 
     private static String entityId(Entity entity) {
@@ -1292,6 +1299,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         String lower = text.toLowerCase(Locale.ROOT);
         adCheckChat(text, lower);
         discordChatLine(text);
+        if (areaZeroMode && !text.startsWith("[RadiantAlert]") && lower.contains("claimed") && (lower.contains("spot") || lower.contains("dowsing"))) {
+            dIgnoreNow = true;                           // the server says the spot is already claimed: give it up
+            autoLog("SPOT claimed: " + text);
+        }
         if (areaZeroMode && !text.startsWith("[RadiantAlert]") && lower.contains("another party is fighting this pokemon")) {
             spoonHandled.clear();                       // the Paradox Pokémon is locked by someone else: ignore it, treat it as if there were no spoon
             autoLog("PARADOX locked by another party - ignoring it and keeping away from it: " + text);
@@ -1435,6 +1446,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         client.player.networkHandler.sendChatCommand(homeCommand());
         autoLog("SENT /" + homeCommand());
         say(client, "Sent /" + homeCommand());
+        discordUpdate("Teleporting home (/" + homeCommand() + ")" + (homeWhy.isEmpty() ? "" : ": " + homeWhy));
+        homeWhy = "";
     }
 
     // ============================== Catching ==============================
@@ -1831,6 +1844,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         autoLog("CATCH stop: " + message);
         say(client, message);
         if (wasCore) discordUpdate("Zygarde Core catch finished: " + message);
+        homeWhy = message;
         if (goHome) sendHome(client);
     }
 
@@ -6329,6 +6343,31 @@ public class RadiantAlertClient implements ClientModInitializer {
         dPath = List.of();
     }
 
+    /** Sends back into their balls any Pokémon of yours that is out and is not Ursaluna (the same message as pressing R for it). */
+    private boolean recallStrays(MinecraftClient client) {
+        if (client.player == null || client.world == null) return false;
+        boolean any = false;
+        try {
+            List<Pokemon> party = readParty();
+            for (PokemonEntity pe : client.world.getEntitiesByClass(PokemonEntity.class, client.player.getBoundingBox().expand(40),
+                    x -> client.player.getUuid().equals(x.getOwnerUuid()) && !x.isRemoved())) {
+                if (pe.getPokemon().getSpecies().getName().toLowerCase(Locale.ROOT).contains(RIDE_SPECIES)) continue;
+                for (int i = 0; i < party.size(); i++) {
+                    Pokemon p = party.get(i);
+                    if (p != null && p.getUuid().equals(pe.getPokemon().getUuid())) {
+                        trySendOutPacket(i);
+                        autoLog("RIDE recalled " + pe.getPokemon().getSpecies().getName() + " (it was out and in the way)");
+                        any = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            autoLog("RIDE could not check for other Pokémon that are out: " + t);
+        }
+        return any;
+    }
+
     /** The same message as pressing R for Ursaluna: it goes back into its ball (and you are off it). */
     private void recallRideMon() {
         try {
@@ -6442,11 +6481,11 @@ public class RadiantAlertClient implements ClientModInitializer {
                 rewardFinish("nothing more came within " + (rewardWaitMs / 1000) + " s");
                 return;
             }
-            if (Math.hypot(base.x - spot.x, base.z - spot.z) > 6) {    // pushed away from the spot: back to it
-                dowseWalk(client, player, spot, 3.0, 8.0, false, 6);
-            } else {
-                releaseKeys(client);
+            if (Math.hypot(base.x - spot.x, base.z - spot.z) > 6) {    // moved away from the spot (by you): that is the end of the wait
+                rewardFinish("moved away from the spot");
+                return;
             }
+            releaseKeys(client);
             return;
         }
 
@@ -6540,6 +6579,33 @@ public class RadiantAlertClient implements ClientModInitializer {
         } else {
             dowseWalk(client, player, next.getPos(), 1.2, 14.0, false, 3);
         }
+    }
+
+    /** Sitting still in Area Zero: is there a reason to move now (a bar, a spot, a reward, something dangerous near)? */
+    private boolean dowseNeedsToMove(MinecraftClient client) {
+        if (client.player == null) return false;
+        if (scanBarActive || scanExact != null || rewardState != 0 || !rewardQueue.isEmpty() || dRemountTrigger) return true;
+        Entity v = client.player.getVehicle();
+        try {
+            return nearestThreat(client, v != null ? v.getPos() : client.player.getPos()) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Is the player holding a movement key on the keyboard (the bot never presses physical keys)? */
+    private boolean userSteering(MinecraftClient client) {
+        try {
+            long window = client.getWindow().getHandle();
+            for (KeyBinding kb : new KeyBinding[]{client.options.forwardKey, client.options.backKey, client.options.leftKey,
+                    client.options.rightKey, client.options.jumpKey, client.options.sneakKey}) {
+                int code = InputUtil.fromTranslationKey(kb.getBoundKeyTranslationKey()).getCode();
+                if (code > 0 && InputUtil.isKeyPressed(window, code)) return true;
+            }
+        } catch (Throwable ignored) {
+            // cannot tell: carry on as normal
+        }
+        return false;
     }
 
     private boolean isIgnoredSpot(double x, double z) {
@@ -6716,6 +6782,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         dFrozenWindows = 0;
         dRemountTrigger = false;
         dOrbitTicks = 0;
+        dTooHighSince = 0;
+        dYawFilt = Float.NaN;
     }
 
     /**
@@ -6735,10 +6803,11 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog("DOWSE trapped again and again (" + why + ") - warping to /" + warpCommand());
             say(client, "Trapped again and again (" + why + ") - warping back to /" + warpCommand() + ".");
             resetDowseDeep();
-            sendWarpCenter(client);
+            sendWarpCenter(client, "stuck again and again (" + why + ")");
             return;
         }
         autoLog("DOWSE trapped: " + why + " - starting the hunt over from here");
+        discordUpdate("Restarted the hunt from where it stood (" + why + ").");
         dowseStarted = false;                                        // a clean start, like /radiantalert areazero
         resetDowseDeep();
         homeCooldownUntil = nowT + 1500;
@@ -6769,6 +6838,27 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog(String.format("DOWSE new exploring centre %.0f, %.0f", base.x, base.z));
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
+
+        if (dIgnoreNow) {
+            dIgnoreNow = false;
+            if (scanExact != null || scanActiveBar != null) {
+                dowseIgnoreSpot(client, "the server says it is already claimed");
+                return;
+            }
+        }
+        // the player is driving (a movement key is held): hands off for a few seconds, nothing is taken back
+        if (userSteering(client)) {
+            if (now >= userPausedUntil) autoLog("DOWSE the player is steering - hands off");
+            userPausedUntil = now + 5000;
+        }
+        if (now < userPausedUntil) {
+            KeyBinding.updatePressedStates();                              // the keys follow the keyboard again
+            dowseTrackStart = now;
+            dNoRouteSince = 0;
+            dWinPos = null;
+            dLongPos = null;
+            return;
+        }
 
         // cannot move at all on Ursaluna: press R (it goes back in its ball), then get on it again
         if (dRemountTrigger) {
@@ -6851,6 +6941,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                 if (dZygardeTries < 2) {                             // Zygarde goes on the shoulder first (nothing happens if it is already there)
                     dZygardeTries++;
                     if (startShoulder(client, false, ZYGARDE_SPECIES, false, false)) return;
+                }
+                if (recallStrays(client)) {                          // another Pokémon of yours is out (e.g. Zygarde after a failed shoulder try): it blocks the wheel
+                    dowseRideRetryAt = now + 1500;
+                    return;
                 }
                 if (startRide(client, false)) return;                // runs as its own task; the hunt restarts when it is done
                 if (dowseRideDisabled) say(client, "No Ursaluna in your party - going on foot.");
@@ -7007,6 +7101,17 @@ public class RadiantAlertClient implements ClientModInitializer {
             dPlanTight = true;
             dSearchUntil = 0;
             double dSpotNow = Math.hypot(base.x - scanExact.x, base.z - scanExact.z);
+            double dSpotDy = Math.abs(scanExact.y - base.y);
+            if (dSpotNow < 6 && dSpotDy > 6.5) {                       // right under / over it, but too far up or down to pick it up
+                if (dTooHighSince == 0) dTooHighSince = now;
+                else if (now - dTooHighSince > 2500) {
+                    dowseIgnoreSpot(client, "it is " + Math.round(dSpotDy) + " blocks " + (scanExact.y > base.y ? "above" : "below") + " me");
+                    dTooHighSince = 0;
+                    return;
+                }
+            } else {
+                dTooHighSince = 0;
+            }
             if (dowseGoal == null || dowseGoal.distanceTo(scanExact) > 3) {      // a new spot
                 dSpotRadius = 3;
                 dSpotGiveUps = 0;
@@ -7236,11 +7341,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                     }
                 } else {                                                     // at the spot: the pickup happens by itself
                     if (dowseSpotWaitSince == 0) dowseSpotWaitSince = now;
-                    if (now - dowseSpotWaitSince > 15000) {
-                        autoLog("DOWSE waited 15 s at the spot and nothing happened - dropping it");
-                        scanExacts.clear();
-                        scanExact = null;
+                    if (now - dowseSpotWaitSince > 15000) {                                  // it would have been picked up by now: give it up for good
                         dowseSpotWaitSince = 0;
+                        dowseIgnoreSpot(client, "waited 15 s at it and nothing happened");
+                        return;
                     }
                 }
             }
@@ -7648,14 +7752,19 @@ public class RadiantAlertClient implements ClientModInitializer {
         // the camera: toward the point ahead on the route, at a limited turning speed
         float desiredYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0f;
         if (mount != null && !direct) desiredYaw += dowseSideBias(client, base, mount.getYaw());   // too close to something at the side: move across a bit
+        if (mount != null) {                                           // the wanted heading is smoothed: turns start and end gently
+            if (Float.isNaN(dYawFilt)) dYawFilt = desiredYaw;
+            dYawFilt += MathHelper.wrapDegrees(desiredYaw - dYawFilt) * 0.25f;
+            desiredYaw = dYawFilt;
+        }
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
         // The camera steers the mount, but it never gets far ahead of the mount's own heading (40 degrees, 30 while sprinting) and it
         // turns gently (3 degrees a tick at most): the mount takes wide, smooth turns instead of spinning round its aim point.
         float curYaw = player.getYaw();
-        float camTarget = mount != null ? bodyYaw + MathHelper.clamp(err, dSprinting ? -30.0f : -40.0f, dSprinting ? 30.0f : 40.0f) : desiredYaw;
+        float camTarget = mount != null ? bodyYaw + MathHelper.clamp(err, dSprinting ? -20.0f : -28.0f, dSprinting ? 20.0f : 28.0f) : desiredYaw;
         float delta = MathHelper.wrapDegrees(camTarget - curYaw);
-        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.2f : 0.3f), mount != null ? -3.0f : -5.0f, mount != null ? 3.0f : 5.0f));
+        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.15f : 0.3f), mount != null ? -2.2f : -5.0f, mount != null ? 2.2f : 5.0f));
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
@@ -7769,7 +7878,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     /** Area Zero: after the clean-up, go back to the centre warp. */
-    private void sendWarpCenter(MinecraftClient client) {
+    private void sendWarpCenter(MinecraftClient client, String why) {
         if (client.player == null) return;
         restoreSwaps(client);
         long now = System.currentTimeMillis();
@@ -7778,8 +7887,9 @@ public class RadiantAlertClient implements ClientModInitializer {
         homeCooldownUntil = now + (areaZeroMode ? 5000 : HOME_COOLDOWN_MS);   // Area Zero: start again as soon as it has arrived
         String cmd = warpCommandNow();
         client.player.networkHandler.sendChatCommand(cmd);
-        autoLog("SENT /" + cmd);
+        autoLog("SENT /" + cmd + " (" + why + ")");
         say(client, "Sent /" + cmd);
+        discordUpdate("Going to the centre (/" + cmd + "): " + why);
     }
 
     // ============================== Which home ==============================
@@ -8384,7 +8494,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         int n = dropsDone;
         cleanCooldownUntil = System.currentTimeMillis() + CLEAN_COOLDOWN_MS;
         stopClean(client, "Dropped " + n + " item action(s).");
-        if (areaZeroMode) sendWarpCenter(client);      // Area Zero: back to the centre warp, not home
+        if (areaZeroMode) sendWarpCenter(client, "inventory clean-up finished");      // Area Zero: back to the centre warp, not home
         else if (RETURN_HOME_AFTER_CLEAN) sendHome(client);
     }
 
@@ -8883,6 +8993,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private void stopHoopa(MinecraftClient client, String message) {
+        if (areaZeroMode && ZYGARDE_SPECIES.equalsIgnoreCase(shoulderSpecies) && !message.contains("is on your shoulder")) dZygardeTries = 2;   // it did not work: do not try again
         boolean quietHunt = areaZeroMode && (rideMode || ZYGARDE_SPECIES.equalsIgnoreCase(shoulderSpecies));   // Area Zero: only in the log
         boolean backToWormhole = hoopaReturn;
         hoopaReturn = false;

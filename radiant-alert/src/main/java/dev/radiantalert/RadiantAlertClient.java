@@ -104,8 +104,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -126,6 +128,7 @@ import java.util.stream.Stream;
  *  (while any automatic feature is on: /feed when hunger is low, /healpokemon when a Pokémon has fainted)
  *  /radiantalert wt           wonder trades one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes; again to stop;
  *                             /radiantalert wt test tries the whole thing once but does NOT click the tick
+ *  /radiantalert track        records everything the hunt does (and where it is) in radiantalert-track.txt; again to stop; clear
  *  /radiantalert mention <user id>  that Discord user is @-ed when a shiny / radiant Pokémon spawns or Zygarde Cells / Cores appear
  *  /radiantalert update <channel id>  reports Zygarde Cells / Cores (and their catches) to that Discord channel through the bot;
  *                             /radiantalert update off stops, /radiantalert update alone: status or on again with the saved channel
@@ -524,6 +527,9 @@ public class RadiantAlertClient implements ClientModInitializer {
     private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
     private long dTooHighSince = 0, userPausedUntil = 0, dWetLogAt = 0, dJumpHoldStart = 0, dJumpCooldownUntil = 0, dRouteBlockAt = 0;
     private boolean dJumpHold = false;                     // holding the jump key (the charged jump) to reach a dowsing spot
+    private int dUnstickTicks = 0, dBlockedTicks = 0, dUnstickCount = 0;      // the back-out-and-turn-away manoeuvre
+    private float dUnstickYaw = 0, dObsUrgency = 0;       // where the manoeuvre turns to; how close the thing ahead is (0..1)
+    private long dUnstickWindow = 0, dNoPathSince = 0;
     private long dRouteScanOffUntil = 0, dRouteScanWindow = 0;
     private int dRouteScanHits = 0;
     private int dJumpTries = 0;
@@ -655,6 +661,15 @@ public class RadiantAlertClient implements ClientModInitializer {
                         : "Auto-rejoin OFF.");
                     return 1;
                 }))
+                .then(ClientCommandManager.literal("track")
+                    .executes(ctx -> {
+                        trackCommand(MinecraftClient.getInstance(), null);
+                        return 1;
+                    })
+                    .then(ClientCommandManager.literal("clear").executes(ctx -> {
+                        trackCommand(MinecraftClient.getInstance(), "clear");
+                        return 1;
+                    })))
                 .then(ClientCommandManager.literal("mention")
                     .executes(ctx -> {
                         mentionCommand(MinecraftClient.getInstance(), null);
@@ -5245,6 +5260,169 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
+    // ============================== Flight recorder: what the mod is doing and where it is ==============================
+    //
+    // While the Area Zero hunt rides, a sample is kept every second tick in memory (the last 400, about 40 seconds): position, heading,
+    // speed, which keys are held, the mode, the route, the aim point, what is ahead. When something goes wrong (it hit something, it was
+    // stuck, a restart) the last 120 samples and a map of the blocks round the mount are written to radiantalert-track.txt.
+    // /radiantalert track writes every sample to that file as well (for a longer look). Send that file when it misbehaves.
+
+    private volatile boolean trackOn = false;
+    private final java.util.ArrayDeque<String> trackRing = new java.util.ArrayDeque<>();
+    private long trackStart = 0, trackIncidentAt = 0, trackLines = 0;
+    private float trackLastYaw = Float.NaN;
+    private static final String TRACK_FILE = "radiantalert-track.txt";
+
+    private void trackWrite(String line) {
+        try {
+            Path dir = FabricLoader.getInstance().getGameDir();
+            Path f = dir.resolve(TRACK_FILE);
+            if ((trackLines++ % 500) == 0 && Files.exists(f) && Files.size(f) > 6_000_000L) {
+                Files.move(f, dir.resolve("radiantalert-track.old.txt"), StandardCopyOption.REPLACE_EXISTING);   // keeps the last 6 MB or so
+            }
+            Files.writeString(f, line + System.lineSeparator(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            // not worth stopping for
+        }
+    }
+
+    private synchronized void trackAdd(String line) {
+        trackRing.addLast(line);
+        while (trackRing.size() > 400) trackRing.pollFirst();
+        if (trackOn) trackWrite(line);
+    }
+
+    private void trackSample(MinecraftClient client, Entity mover, Vec3d base, boolean fwd, boolean spr, boolean jmp, String extra) {
+        if (client.world == null) return;
+        long now = System.currentTimeMillis();
+        if (trackStart == 0) trackStart = now;
+        Vec3d v = mover.getVelocity();
+        double spd = Math.hypot(v.x, v.z) * 20.0;
+        double velDir = spd > 0.5 ? Math.toDegrees(Math.atan2(-v.x, v.z)) : Double.NaN;
+        float myaw = mover.getYaw();
+        double rate = Float.isNaN(trackLastYaw) ? 0 : MathHelper.wrapDegrees(myaw - trackLastYaw) * 10.0;    // degrees a second (a sample every 0.1 s)
+        trackLastYaw = myaw;
+        double obs = blockedDistance(client.world, base, myaw, 14, true);
+        trackAdd(String.format(Locale.ROOT, "T=%.1f mode=%s pos=%.2f,%.2f,%.2f yaw=%.0f cam=%.0f spd=%.1f vel=%s turn=%.0f/s gnd=%d hit=%d fwd=%d spr=%d jmp=%d back=%d path=%d/%d obs=%.1f str=%d %s",
+            (now - trackStart) / 1000.0, dMode, base.x, base.y, base.z, myaw, client.player.getYaw(), spd,
+            Double.isNaN(velDir) ? "-" : String.format(Locale.ROOT, "%.0f", velDir), rate, mover.isOnGround() ? 1 : 0,
+            mover.horizontalCollision ? 1 : 0, fwd ? 1 : 0, spr ? 1 : 0, jmp ? 1 : 0, dBackTicks > 0 ? 1 : 0, dPathIndex, dPath.size(), obs,
+            dStuckStrikes, extra));
+    }
+
+    /** Writes what happened just before (and a map of the blocks round the mount) to radiantalert-track.txt. At most once every 3 seconds. */
+    private void trackIncident(MinecraftClient client, String why, Vec3d base, float yaw) {
+        long now = System.currentTimeMillis();
+        if (now - trackIncidentAt < 3000) return;
+        trackIncidentAt = now;
+        StringBuilder sb = new StringBuilder();
+        sb.append("==== INCIDENT ").append(new SimpleDateFormat("HH:mm:ss").format(new Date())).append(": ").append(why)
+            .append(String.format(Locale.ROOT, " at %.1f, %.1f, %.1f facing %.0f (mode %s, route %d/%d) ====", base.x, base.y, base.z, yaw, dMode, dPathIndex, dPath.size()));
+        if (!trackOn) {                                                    // (with continuous recording these lines are in the file already)
+            synchronized (this) {
+                int skip = Math.max(0, trackRing.size() - 120);
+                int i = 0;
+                for (String l : trackRing) {
+                    if (i++ >= skip) sb.append('\n').append(l);
+                }
+            }
+        }
+        if (client.world != null) sb.append('\n').append(trackWorldMap(client.world, base, yaw));
+        sb.append("\n==== end of incident ====");
+        trackWrite(sb.toString());
+    }
+
+    /** A top-down map of 17 x 17 blocks round the mount: # in the way, 1 a one-block step, 0 level, a-d lower, ~ water, . a deep drop. */
+    private String trackWorldMap(ClientWorld world, Vec3d base, float yaw) {
+        int cx = MathHelper.floor(base.x), cz = MathHelper.floor(base.z), fy = MathHelper.floor(base.y + 0.05);
+        float yn = (yaw % 360 + 360) % 360;
+        String facing = yn < 45 || yn >= 315 ? "south (down the page)" : yn < 135 ? "west (left)" : yn < 225 ? "north (up the page)" : "east (right)";
+        StringBuilder sb = new StringBuilder("map (north up, east right; @ = the mount, facing " + facing
+            + "; # = something in the way, 1 = a one-block step up, 0 = level, a-d = 1-4 lower, ~ = water, . = a deep drop):\n");
+        for (int z = cz - 8; z <= cz + 8; z++) {
+            for (int x = cx - 8; x <= cx + 8; x++) {
+                char c;
+                if (x == cx && z == cz) {
+                    c = '@';
+                } else if (!world.getFluidState(new BlockPos(x, fy, z)).isEmpty() || !world.getFluidState(new BlockPos(x, fy - 1, z)).isEmpty()) {
+                    c = '~';
+                } else if (solidish(world, x, fy + 1, z) || solidish(world, x, fy + 2, z) || solidish(world, x, fy + 3, z)) {
+                    c = '#';
+                } else if (solidish(world, x, fy, z)) {
+                    c = '1';
+                } else {
+                    c = '.';
+                    for (int d = 1; d <= 4; d++) {
+                        if (solidish(world, x, fy - d, z)) {
+                            c = d == 1 ? '0' : (char) ('a' + d - 2);
+                            break;
+                        }
+                    }
+                }
+                sb.append(c);
+            }
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private void trackCommand(MinecraftClient client, String arg) {
+        String a = arg == null ? "" : arg.trim();
+        if (a.equalsIgnoreCase("clear")) {
+            try {
+                Files.deleteIfExists(FabricLoader.getInstance().getGameDir().resolve(TRACK_FILE));
+                Files.deleteIfExists(FabricLoader.getInstance().getGameDir().resolve("radiantalert-track.old.txt"));
+            } catch (IOException ignored) {
+                // fine
+            }
+            synchronized (this) {
+                trackRing.clear();
+            }
+            say(client, "The recording is cleared.");
+            return;
+        }
+        trackOn = !trackOn;
+        if (trackOn) {
+            trackStart = System.currentTimeMillis();
+            trackWrite("==== recording started " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()) + " (room " + RIDE_MARGIN + ", height " + RIDE_HEIGHT + ") ====");
+            say(client, "Recording ON: every move of the hunt is written to radiantalert-track.txt (in the game folder). Run it until the problem shows up, "
+                + "then /radiantalert track again to stop, and send me that file. (Even when this is off, problems are written to the file with the last 12 seconds.)");
+        } else {
+            say(client, "Recording OFF. The file is radiantalert-track.txt in the game folder.");
+        }
+    }
+
+    /** Away from what is in the way: back up while turning toward the freest direction, then go forward that way, then plan again. */
+    private void startUnstick(MinecraftClient client, Vec3d base, float headYaw, String why) {
+        long now = System.currentTimeMillis();
+        if (now - dUnstickWindow > 60000) {
+            dUnstickWindow = now;
+            dUnstickCount = 0;
+        }
+        dUnstickCount++;
+        boolean water = rewardState != 2 && rewardState != 3;
+        float bestOff = 90;
+        double bestFree = -1;
+        for (float off : new float[]{45, -45, 90, -90, 135, -135, 180}) {
+            double d = client.world == null ? -1 : blockedDistance(client.world, base, headYaw + off, 10, water);
+            double free = d < 0 ? 11 : d;
+            if (free > bestFree + 0.01) {
+                bestFree = free;
+                bestOff = off;
+            }
+        }
+        dUnstickYaw = MathHelper.wrapDegrees(headYaw + bestOff);
+        dUnstickTicks = 45;
+        double a = Math.toRadians(headYaw);
+        dBlocked.add(BlockPos.asLong(MathHelper.floor(base.x - Math.sin(a) * 1.5), MathHelper.floor(base.y + 0.05), MathHelper.floor(base.z + Math.cos(a) * 1.5)));
+        dPath = List.of();
+        dNeedReplan = true;
+        dReplanIn = 0;
+        dBlockedTicks = 0;
+        autoLog(String.format(Locale.ROOT, "DOWSE %s - backing out and turning to %.0f (that way is free for %.0f blocks), time %d", why, dUnstickYaw, bestFree, dUnstickCount));
+        trackIncident(client, why, base, headYaw);
+    }
+
     // ============================== Ad: remembered in a file ==============================
 
     private static Path adFile() {
@@ -6426,6 +6604,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     /** Mounted but not able to move at all: press R (the same message: Ursaluna goes back into its ball), then the ride routine throws it out and gets on. */
     private void dowseRemount(MinecraftClient client, long now) {
         autoLog("DOWSE cannot move on Ursaluna - recalling it (R) and getting on again");
+        if (client.player != null) trackIncident(client, "cannot move on Ursaluna", client.player.getVehicle() != null ? client.player.getVehicle().getPos() : client.player.getPos(), client.player.getYaw());
         releaseKeys(client);
         dPath = List.of();
         dowseGoal = null;
@@ -6857,11 +7036,13 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     /** Swerve away from what is ahead (toward the freer side) without slowing down; it eases off again once the way is clear. */
     private float obstacleBias(ClientWorld world, Vec3d base, float headYaw, double bps, boolean waterCounts) {
-        double reach = MathHelper.clamp(6.0 + bps * 1.0, 8.0, 18.0);        // further ahead the faster it goes: time to turn gently
-        if (blockedDistance(world, base, headYaw, reach, waterCounts) > 0) {
+        // It keeps going forward while it turns (about a second to turn a quarter circle), so the distance it needs grows with its speed.
+        double reach = MathHelper.clamp(8.0 + bps * 1.4, 10.0, 26.0);
+        double ahead = blockedDistance(world, base, headYaw, reach, waterCounts);
+        if (ahead > 0) {
             double best = -1;
             float bestOff = 0;
-            for (float off : new float[]{-30, 30, -60, 60}) {                // which way is free for longest?
+            for (float off : new float[]{-30, 30, -60, 60, -90, 90}) {          // which way is free for longest?
                 double d = blockedDistance(world, base, headYaw + off, reach, waterCounts);
                 double free = d < 0 ? reach + 1 : d;
                 if (free > best + 0.01) {
@@ -6869,9 +7050,12 @@ public class RadiantAlertClient implements ClientModInitializer {
                     bestOff = off;
                 }
             }
-            dObsBias = MathHelper.clamp(dObsBias + Math.signum(bestOff) * 4.0f, -45.0f, 45.0f);
+            float u = (float) MathHelper.clamp((reach - ahead) / (reach * 0.8), 0.0, 1.0);       // 0 far away .. 1 close
+            dObsUrgency = Math.max(dObsUrgency * 0.9f, u);
+            dObsBias = MathHelper.clamp(dObsBias + Math.signum(bestOff) * (4.0f + 8.0f * u), -70.0f, 70.0f);
         } else {
             dObsBias *= 0.9f;
+            dObsUrgency *= 0.85f;
         }
         return dObsBias;
     }
@@ -7078,6 +7262,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         dowseSpotWaitSince = 0;
         dFrozenWindows = 0;
         dRemountTrigger = false;
+        dUnstickTicks = 0;
+        dBlockedTicks = 0;
+        dNoPathSince = 0;
+        dObsUrgency = 0;
         dOrbitTicks = 0;
         dTooHighSince = 0;
         dYawFilt = Float.NaN;
@@ -7107,6 +7295,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             return;
         }
         autoLog("DOWSE trapped: " + why + " - starting the hunt over from here");
+        if (client.player != null) trackIncident(client, "restart: " + why, client.player.getVehicle() != null ? client.player.getVehicle().getPos() : client.player.getPos(), client.player.getYaw());
         dowseStarted = false;                                        // a clean start, like /radiantalert areazero
         resetDowseDeep();
         homeCooldownUntil = nowT + 1500;
@@ -7332,6 +7521,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             dNextCands.clear();
             dNextTries = 0;
             dSpotRadius = 3;
+            dUnstickTicks = 0;
             dLegFailRounds = 0;
             dowseTrackStart = now;
             dowseSpotWaitSince = 0;
@@ -7899,6 +8089,34 @@ public class RadiantAlertClient implements ClientModInitializer {
             return 1;
         }
 
+        // the manoeuvre after hitting something: back up while turning away, then go that way, then plan again
+        if (dUnstickTicks > 0) {
+            dUnstickTicks--;
+            boolean backing = dUnstickTicks > 20;
+            float cy = player.getYaw();
+            float dd = MathHelper.wrapDegrees(dUnstickYaw - cy);
+            player.setYaw(cy + MathHelper.clamp(dd * 0.35f, -9.0f, 9.0f));        // quick turns here: it is not running now
+            client.options.forwardKey.setPressed(!backing);
+            client.options.backKey.setPressed(backing);
+            client.options.leftKey.setPressed(false);
+            client.options.rightKey.setPressed(false);
+            client.options.sprintKey.setPressed(false);
+            client.options.jumpKey.setPressed(false);
+            keysHeld = true;
+            dFwdPressed = false;
+            if ((dTicks & 1) == 0) trackSample(client, mount != null ? mount : player, base, !backing, false, false, String.format(Locale.ROOT, "phase=%s want=%.0f", backing ? "unstick-back" : "unstick-forward", dUnstickYaw));
+            if (dUnstickTicks == 0) {
+                dNeedReplan = true;
+                dReplanIn = 0;
+                dPath = List.of();
+                if (dUnstickCount >= 5) {                                          // it keeps happening: start the hunt over from here
+                    dUnstickCount = 0;
+                    return 3;
+                }
+            }
+            return 0;
+        }
+
         // backing out of a jam (only after a bump or being stuck)
         if (dBackTicks > 0) {
             dBackTicks--;
@@ -8030,11 +8248,19 @@ public class RadiantAlertClient implements ClientModInitializer {
                 if (crossTrack > 5) dNeedReplan = true;                // pushed well off the route: plan the same route again from here
             }
         }
-        if (!havePath && !direct) {                                    // no route (yet): do not ride blind
+        if (!havePath && !direct) {                                    // no route (yet): do not ride blind - but do not stand there either
             dFwdPressed = false;
+            long nowP = System.currentTimeMillis();
+            if (dNoPathSince == 0) dNoPathSince = nowP;
+            if (mount != null && nowP - dNoPathSince > 1500 && !"still".equals(dMode) && !"reward".equals(dMode)) {
+                dNoPathSince = nowP;
+                startUnstick(client, base, mount.getYaw(), "no route from here");
+                return result;
+            }
             releaseKeys(client);
             return result;
         }
+        dNoPathSince = 0;
         double dx = tx - base.x;
         double dz = tz - base.z;
         if (Math.hypot(dx, dz) < 0.6) {                                // the aim point is right on top of the mount: aim at the goal, or keep the heading
@@ -8087,7 +8313,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dEscapeTrigger = true;
                     dEscapeFromStrikes = dStuckStrikes;
                 }
-                if (dStuckStrikes % 2 == 0) dBackTicks = 30;
+                startUnstick(client, base, mount != null ? mount.getYaw() : player.getYaw(), "stuck (" + dStuckStrikes + ")");
                 if (dStuckStrikes >= 6) {
                     dStuckStrikes = 0;
                     return 3;
@@ -8149,9 +8375,12 @@ public class RadiantAlertClient implements ClientModInitializer {
         // The camera steers the mount, but it never gets far ahead of the mount's own heading (40 degrees, 30 while sprinting) and it
         // turns gently (3 degrees a tick at most): the mount takes wide, smooth turns instead of spinning round its aim point.
         float curYaw = player.getYaw();
-        float camTarget = mount != null ? bodyYaw + MathHelper.clamp(err, dSprinting ? -20.0f : -28.0f, dSprinting ? 20.0f : 28.0f) : desiredYaw;
+        // (the closer something is ahead, the further the camera may lead and the faster it turns: sharper turns when they are needed)
+        float lead = (dSprinting ? 20.0f : 28.0f) + 35.0f * dObsUrgency;
+        float rate = 2.2f + 3.3f * dObsUrgency;
+        float camTarget = mount != null ? bodyYaw + MathHelper.clamp(err, -lead, lead) : desiredYaw;
         float delta = MathHelper.wrapDegrees(camTarget - curYaw);
-        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.15f : 0.3f), mount != null ? -2.2f : -5.0f, mount != null ? 2.2f : 5.0f));
+        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.15f + 0.25f * dObsUrgency : 0.3f), mount != null ? -rate : -5.0f, mount != null ? rate : 5.0f));
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
@@ -8186,11 +8415,22 @@ public class RadiantAlertClient implements ClientModInitializer {
             dPath = List.of();
             dReplanIn = 0;
             dNeedReplan = true;
-            dBackTicks = 12;
             dMarginBonus = 1;
             dMarginBonusUntil = System.currentTimeMillis() + 90000;
             autoLog(String.format("DOWSE bumped into something at %.1f, %.1f", base.x, base.z));
-            releaseKeys(client);
+            startUnstick(client, base, bodyYaw, "bumped into something");
+            return result;
+        }
+
+        // Pressed against something and hardly moving, whether or not the game calls it a collision: back out and turn away. It must never
+        // stand there until someone moves it.
+        boolean pressed = forward && ((mover.horizontalCollision && barely)
+            || (mount != null && client.world != null && barely && blockedDistance(client.world, base, bodyYaw, 2.0, waterMatters) > 0));
+        if (pressed) dBlockedTicks++;
+        else dBlockedTicks = Math.max(0, dBlockedTicks - 2);
+        if (dBlockedTicks > 14 && mount != null) {
+            dBlockedTicks = 0;
+            startUnstick(client, base, bodyYaw, "pressed against something");
             return result;
         }
 
@@ -8239,13 +8479,10 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
         }
 
-        if (mount != null && client.world != null && forward) {              // very close and still facing it: stop short (the swerve takes over)
-            double obsClose = blockedDistance(client.world, base, bodyYaw, 2.5, waterMatters);
-            if (obsClose > 0 && obsClose <= 2.0) {
-                forward = false;
-                sprint = false;
-                dSprinting = false;
-            }
+        // Close to something it could not swerve round in time: no sprint, so the turn is tighter - but it keeps moving.
+        if (sprint && dObsUrgency > 0.75) {
+            sprint = false;
+            dSprinting = false;
         }
 
         dFwdPressed = forward;
@@ -8256,6 +8493,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         client.options.sprintKey.setPressed(sprint);
         client.options.jumpKey.setPressed(jump);
         keysHeld = true;
+        if ((dTicks & 1) == 0) {
+            trackSample(client, mover, base, forward, sprint, jump, String.format(Locale.ROOT, "err=%.0f want=%.0f cross=%.1f aim=%.1f,%.1f goal=%.1f,%.1f bias=%.0f urg=%.2f stam=%.2f rw=%d",
+                err, desiredYaw, crossTrack, tx, tz, goal.x, goal.z, dObsBias, dObsUrgency, mountStamina, rewardState));
+        }
         return result;
     }
 
@@ -9518,6 +9759,10 @@ public class RadiantAlertClient implements ClientModInitializer {
     /** Short action log (catches, plans, hops, commands) saved to radiantalert-auto.txt. */
     private void autoLog(String text) {
         listenLog("[bot] " + text);
+        if (text.startsWith("DOWSE") || text.startsWith("RIDE") || text.startsWith("REWARD") || text.startsWith("HOOPA") || text.startsWith("PARADOX")
+                || text.startsWith("VITALS") || text.startsWith("SPOT")) {
+            trackAdd("EVENT " + new SimpleDateFormat("HH:mm:ss.SSS").format(new Date()) + " " + text);
+        }
         if (autoLogLines++ > AUTO_LOG_MAX_LINES) return;
         String time = new SimpleDateFormat("HH:mm:ss.SSS").format(new Date());
         appendToFile("radiantalert-auto.txt", "[" + time + "] " + text);

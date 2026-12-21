@@ -36,6 +36,7 @@ import net.minecraft.screen.slot.Slot;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.network.PlayerListEntry;
 import net.minecraft.client.network.ServerAddress;
 import net.minecraft.client.network.ServerInfo;
 import net.minecraft.client.option.KeyBinding;
@@ -527,7 +528,20 @@ public class RadiantAlertClient implements ClientModInitializer {
     private int dFleeIdx = 0, dSpotRadius = 3, dFwdTicks = 0, dSpotGiveUps = 0, dZygardeTries = 0, dOrbitTicks = 0;
     private long dTooHighSince = 0, userPausedUntil = 0, dWetLogAt = 0, dJumpHoldStart = 0, dJumpCooldownUntil = 0, dRouteBlockAt = 0;
     private boolean dJumpHold = false;                     // holding the jump key (the charged jump) to reach a dowsing spot
-    private int dUnstickTicks = 0, dBlockedTicks = 0, dUnstickCount = 0;      // the back-out-and-turn-away manoeuvre
+    private int dUnstickTicks = 0, dBlockedTicks = 0, dUnstickCount = 0, dUnstickPhase = 0, dUnstickGo = 0, dAheadTick = -10;      // the turn-on-the-spot manoeuvre
+    private double dAheadD = -1, dAheadCached = -1, dCapNow = 99;      // how far it is clear straight ahead; the speed it may go at
+    private boolean dCoast = false, dSprintOut = false;
+    private long dSprintChangeAt = 0;
+    private float dObsDir = 0;
+    private final java.util.concurrent.ExecutorService dPlanExec = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "radiantalert-planner");
+        t.setDaemon(true);
+        return t;
+    });
+    private java.util.concurrent.CompletableFuture<RideNav.Result> dNextFuture = null;      // the next route, being planned on another thread
+    private Vec3d dNextFutureGoal = null;
+    private long trackLastNs = 0;
+    private Vec3d trackLastPos = null;
     private float dUnstickYaw = 0, dObsUrgency = 0;       // where the manoeuvre turns to; how close the thing ahead is (0..1)
     private long dUnstickWindow = 0, dNoPathSince = 0;
     private long dRouteScanOffUntil = 0, dRouteScanWindow = 0;
@@ -5293,21 +5307,46 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private void trackSample(MinecraftClient client, Entity mover, Vec3d base, boolean fwd, boolean spr, boolean jmp, String extra) {
-        if (client.world == null) return;
+        if (client.world == null || client.player == null) return;
         long now = System.currentTimeMillis();
         if (trackStart == 0) trackStart = now;
+        long ns = System.nanoTime();
+        double dtMs = trackLastNs == 0 ? 100 : (ns - trackLastNs) / 1e6;                  // between two samples: about 100 when the game runs smoothly
+        trackLastNs = ns;
         Vec3d v = mover.getVelocity();
         double spd = Math.hypot(v.x, v.z) * 20.0;
         double velDir = spd > 0.5 ? Math.toDegrees(Math.atan2(-v.x, v.z)) : Double.NaN;
         float myaw = mover.getYaw();
-        double rate = Float.isNaN(trackLastYaw) ? 0 : MathHelper.wrapDegrees(myaw - trackLastYaw) * 10.0;    // degrees a second (a sample every 0.1 s)
+        double rate = Float.isNaN(trackLastYaw) ? 0 : MathHelper.wrapDegrees(myaw - trackLastYaw) * (1000.0 / Math.max(50.0, dtMs));    // degrees a second
         trackLastYaw = myaw;
-        double obs = blockedDistance(client.world, base, myaw, 14, true);
-        trackAdd(String.format(Locale.ROOT, "T=%.1f mode=%s pos=%.2f,%.2f,%.2f yaw=%.0f cam=%.0f spd=%.1f vel=%s turn=%.0f/s gnd=%d hit=%d fwd=%d spr=%d jmp=%d back=%d path=%d/%d obs=%.1f str=%d %s",
+        int ping = -1;
+        try {
+            PlayerListEntry pe = client.getNetworkHandler() == null ? null : client.getNetworkHandler().getPlayerListEntry(client.player.getUuid());
+            if (pe != null) ping = pe.getLatency();
+        } catch (Throwable ignored) {
+            // no ping to show
+        }
+        if (trackLastPos != null) {                                                       // is the server pulling it back?
+            double disp = Math.hypot(base.x - trackLastPos.x, base.z - trackLastPos.z);
+            double expect = spd * dtMs / 1000.0;
+            if (dtMs > 250) {
+                trackAdd(String.format(Locale.ROOT, "EVENT LAG the game took %.0f ms between two samples (about 100 when smooth), ping %d", dtMs, ping));
+            }
+            if (disp > expect + 2.0 + spd * 0.03) {
+                trackAdd(String.format(Locale.ROOT, "EVENT RUBBERBAND jumped %.1f blocks in %.0f ms at %.1f blocks a second (expected %.1f)", disp, dtMs, spd, expect));
+            } else if (spd > 4 && !Double.isNaN(velDir) && disp > 1.0) {
+                double moveDir = Math.toDegrees(Math.atan2(-(base.x - trackLastPos.x), base.z - trackLastPos.z));
+                if (Math.abs(MathHelper.wrapDegrees((float) (moveDir - velDir))) > 120) {
+                    trackAdd(String.format(Locale.ROOT, "EVENT RUBBERBAND moved %.1f blocks backwards against its speed of %.1f", disp, spd));
+                }
+            }
+        }
+        trackLastPos = base;
+        trackAdd(String.format(Locale.ROOT, "T=%.1f mode=%s pos=%.2f,%.2f,%.2f yaw=%.0f cam=%.0f spd=%.1f vel=%s turn=%.0f/s gnd=%d hit=%d fwd=%d spr=%d jmp=%d back=%d path=%d/%d str=%d dt=%.0f ping=%d %s",
             (now - trackStart) / 1000.0, dMode, base.x, base.y, base.z, myaw, client.player.getYaw(), spd,
             Double.isNaN(velDir) ? "-" : String.format(Locale.ROOT, "%.0f", velDir), rate, mover.isOnGround() ? 1 : 0,
-            mover.horizontalCollision ? 1 : 0, fwd ? 1 : 0, spr ? 1 : 0, jmp ? 1 : 0, dBackTicks > 0 ? 1 : 0, dPathIndex, dPath.size(), obs,
-            dStuckStrikes, extra));
+            mover.horizontalCollision ? 1 : 0, fwd ? 1 : 0, spr ? 1 : 0, jmp ? 1 : 0, dBackTicks > 0 ? 1 : 0, dPathIndex, dPath.size(),
+            dStuckStrikes, dtMs, ping, extra));
     }
 
     /** Writes what happened just before (and a map of the blocks round the mount) to radiantalert-track.txt. At most once every 3 seconds. */
@@ -5392,8 +5431,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
-    /** Away from what is in the way: back up while turning toward the freest direction, then go forward that way, then plan again. */
-    private void startUnstick(MinecraftClient client, Vec3d base, float headYaw, String why) {
+    /**
+     * Hit something: turn round on the spot toward a free direction (the one closest to where it wants to go), then go that way and plan
+     * again. No reversing: the mount turns on the spot at about 110 degrees a second, and it backs up at under 1 block a second.
+     */
+    private void startUnstick(MinecraftClient client, Vec3d base, float headYaw, float wantYaw, String why) {
         long now = System.currentTimeMillis();
         if (now - dUnstickWindow > 60000) {
             dUnstickWindow = now;
@@ -5401,25 +5443,38 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         dUnstickCount++;
         boolean water = rewardState != 2 && rewardState != 3;
-        float bestOff = 90;
-        double bestFree = -1;
-        for (float off : new float[]{45, -45, 90, -90, 135, -135, 180}) {
-            double d = client.world == null ? -1 : blockedDistance(client.world, base, headYaw + off, 10, water);
-            double free = d < 0 ? 11 : d;
-            if (free > bestFree + 0.01) {
-                bestFree = free;
-                bestOff = off;
+        float want = Float.isNaN(wantYaw) ? headYaw : wantYaw;
+        float bestYaw = headYaw + 180;
+        double bestScore = -1e9;
+        double bestFreeAny = -1;
+        float anyYaw = headYaw + 180;
+        for (int k = 0; k < 12; k++) {
+            float yaw = MathHelper.wrapDegrees(headYaw + 30.0f * k + 30.0f);
+            double d = client.world == null ? -1 : blockedDistance(client.world, base, yaw, 12, water);
+            double free = d < 0 ? 13 : d;
+            if (free > bestFreeAny) {
+                bestFreeAny = free;
+                anyYaw = yaw;
+            }
+            if (free < 4.0) continue;
+            double score = Math.min(free, 12.0) - 0.035 * Math.abs(MathHelper.wrapDegrees(yaw - want));    // free, and toward where it wants to go
+            if (score > bestScore) {
+                bestScore = score;
+                bestYaw = yaw;
             }
         }
-        dUnstickYaw = MathHelper.wrapDegrees(headYaw + bestOff);
-        dUnstickTicks = 45;
+        if (bestScore < -1e8) bestYaw = anyYaw;
+        dUnstickYaw = MathHelper.wrapDegrees(bestYaw);
+        dUnstickTicks = 90;
+        dUnstickPhase = 0;
+        dUnstickGo = 0;
         double a = Math.toRadians(headYaw);
         dBlocked.add(BlockPos.asLong(MathHelper.floor(base.x - Math.sin(a) * 1.5), MathHelper.floor(base.y + 0.05), MathHelper.floor(base.z + Math.cos(a) * 1.5)));
         dPath = List.of();
         dNeedReplan = true;
         dReplanIn = 0;
         dBlockedTicks = 0;
-        autoLog(String.format(Locale.ROOT, "DOWSE %s - backing out and turning to %.0f (that way is free for %.0f blocks), time %d", why, dUnstickYaw, bestFree, dUnstickCount));
+        autoLog(String.format(Locale.ROOT, "DOWSE %s - turning on the spot to %.0f (free for %.0f blocks), time %d", why, dUnstickYaw, Math.min(bestFreeAny, 13), dUnstickCount));
         trackIncident(client, why, base, headYaw);
     }
 
@@ -6956,15 +7011,14 @@ public class RadiantAlertClient implements ClientModInitializer {
         double fx = -Math.sin(rad), fz = Math.cos(rad);
         double px = -fz, pz = fx;
         int y0 = MathHelper.floor(from.y + 0.05);
-        double[] sides = {0.0, -0.9, 0.9, -1.8, 1.8};              // the mount is wide and swings wider in a turn: five lines across
-        int[] prev = new int[sides.length];
-        java.util.Arrays.fill(prev, y0);
-        for (double d = 1.0; d <= reach; d += 0.5) {
-            for (int i = 0; i < sides.length; i++) {
+        double[] sides = {0.0, -1.3, 1.3};                          // the middle and the two sides of the mount
+        int[] prev = {y0, y0, y0};
+        for (double d = 1.0; d <= reach; d += 0.75) {
+            for (int i = 0; i < 3; i++) {
                 int x = MathHelper.floor(from.x + fx * d + px * sides[i]);
                 int z = MathHelper.floor(from.z + fz * d + pz * sides[i]);
                 int g = Integer.MIN_VALUE;                              // where the feet would be in this column: ground under it, and 4 free above
-                for (int y = prev[i] - 3; y <= prev[i] + 3; y++) {
+                for (int y = prev[i] - 2; y <= prev[i] + 3; y++) {
                     if (solidish(world, x, y - 1, z) && !solidish(world, x, y, z) && !solidish(world, x, y + 1, z)
                             && !solidish(world, x, y + 2, z) && !solidish(world, x, y + 3, z)) {
                         g = y;
@@ -6972,8 +7026,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                     }
                 }
                 if (g == Integer.MIN_VALUE) {
-                    // no room to stand: if there is something solid where its body goes (a wall, a tree, a floating block, a roof) it is an
-                    // obstacle; if there is only a drop it is not
+                    // no room to stand: something solid where its body goes (a wall, a tree, a floating block, a roof) is an obstacle;
+                    // a drop is not
                     if (solidish(world, x, prev[i], z) || solidish(world, x, prev[i] + 1, z) || solidish(world, x, prev[i] + 2, z)
                             || solidish(world, x, prev[i] + 3, z)) return d;
                     continue;
@@ -7035,29 +7089,40 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     /** Swerve away from what is ahead (toward the freer side) without slowing down; it eases off again once the way is clear. */
-    private float obstacleBias(ClientWorld world, Vec3d base, float headYaw, double bps, boolean waterCounts) {
-        // It keeps going forward while it turns (about a second to turn a quarter circle), so the distance it needs grows with its speed.
-        double reach = MathHelper.clamp(8.0 + bps * 1.4, 10.0, 26.0);
-        double ahead = blockedDistance(world, base, headYaw, reach, waterCounts);
-        if (ahead > 0) {
-            double best = -1;
-            float bestOff = 0;
-            for (float off : new float[]{-30, 30, -60, 60, -90, 90}) {          // which way is free for longest?
-                double d = blockedDistance(world, base, headYaw + off, reach, waterCounts);
-                double free = d < 0 ? reach + 1 : d;
-                if (free > best + 0.01) {
-                    best = free;
-                    bestOff = off;
+    private float obstacleBias(ClientWorld world, Vec3d base, float headYaw, double bps, boolean waterCounts, double aheadD) {
+        // Only something it cannot simply slow down for makes it steer; it picks a side once and keeps to it until the way is clear, so it
+        // does not sweep left and right.
+        double safe = 5.0 + bps * 0.5;
+        if (aheadD > 0 && aheadD < safe) {
+            if (Math.abs(dObsBias) < 3.0f) {
+                double best = -1;
+                float bestOff = 40;
+                for (float off : new float[]{-40, 40, -80, 80}) {
+                    double d = blockedDistance(world, base, headYaw + off, 14, waterCounts);
+                    double free = d < 0 ? 15 : d;
+                    if (free > best + 0.01) {
+                        best = free;
+                        bestOff = off;
+                    }
                 }
+                dObsDir = Math.signum(bestOff);
             }
-            float u = (float) MathHelper.clamp((reach - ahead) / (reach * 0.8), 0.0, 1.0);       // 0 far away .. 1 close
+            float u = (float) MathHelper.clamp((safe - aheadD) / safe, 0.0, 1.0);
             dObsUrgency = Math.max(dObsUrgency * 0.9f, u);
-            dObsBias = MathHelper.clamp(dObsBias + Math.signum(bestOff) * (4.0f + 8.0f * u), -70.0f, 70.0f);
+            dObsBias = MathHelper.clamp(dObsBias + dObsDir * (2.0f + 4.0f * u), -35.0f, 35.0f);
         } else {
-            dObsBias *= 0.9f;
+            dObsBias *= 0.8f;
             dObsUrgency *= 0.85f;
         }
         return dObsBias;
+    }
+
+    /** The speed (blocks a second) it can take a turn of this many degrees at: the faster it goes, the wider it turns. */
+    private static double cornerCap(double angDeg) {
+        if (angDeg <= 40) return 99;
+        if (angDeg <= 90) return 19.5 - 6.5 * (angDeg - 40) / 50.0;
+        if (angDeg <= 135) return 13.0 - 5.5 * (angDeg - 90) / 45.0;
+        return 7.5 - 2.0 * Math.min(1.0, (angDeg - 135) / 45.0);
     }
 
     /** Water or lava in the square at the mount's feet (or just below)? */
@@ -7262,6 +7327,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         dowseSpotWaitSince = 0;
         dFrozenWindows = 0;
         dRemountTrigger = false;
+        dNextFuture = null;
+        dNextFutureGoal = null;
+        dCoast = false;
+        dObsBias = 0;
+        dUnstickPhase = 0;
         dUnstickTicks = 0;
         dBlockedTicks = 0;
         dNoPathSince = 0;
@@ -7960,8 +8030,31 @@ public class RadiantAlertClient implements ClientModInitializer {
         return total;
     }
 
-    /** Plans the next route from the end of the current one, a few points per tick, so it never has to stop at the end of a route. */
+    /**
+     * Plans the next route from the end of the current one, so it never has to stop at the end of a route. The search runs on another
+     * thread (one candidate at a time) and is collected here a tick later: it must never hold up the game.
+     */
     private void planNextRoute(MinecraftClient client, ClientPlayerEntity player, Entity mount) {
+        if (dNextFuture != null) {                                    // collect a search that has finished
+            if (!dNextFuture.isDone()) return;
+            RideNav.Result r = null;
+            try {
+                r = dNextFuture.get();
+            } catch (Throwable t) {
+                autoLog("DOWSE next route search failed: " + t);
+            }
+            Vec3d g = dNextFutureGoal;
+            dNextFuture = null;
+            dNextFutureGoal = null;
+            if (r != null && g != null && r.status() == 0) {
+                dNextGoal = g;
+                dNextPath = r.nodes();
+                autoLog(String.format(Locale.ROOT, "DOWSE next route ready: on to %.0f, %.0f (%d points)", g.x, g.z, dNextPath.size()));
+            } else if (g != null) {
+                dowseBadCells.add(cellKey(g.x, g.z));
+            }
+            return;
+        }
         BlockPos endBp = dPath.get(dPath.size() - 1);
         Vec3d end = new Vec3d(endBp.getX() + 0.5, endBp.getY(), endBp.getZ() + 0.5);
         if (dNextCands.isEmpty()) dNextCands = wanderCandidates(client, end);
@@ -7971,20 +8064,20 @@ public class RadiantAlertClient implements ClientModInitializer {
                 dNextCands.add(0, new Vec3d(end.x + Math.cos(a) * 35, end.y, end.z + Math.sin(a) * 35));
             }
         }
-        RideNav nav = rideNav(client, player, mount);
-        nav.budgetMs = 150;
-        for (int tries = 0; tries < 3 && !dNextCands.isEmpty(); tries++) {
-            Vec3d cand = dNextCands.remove(0);
-            dNextTries++;
-            RideNav.Result r = nav.search(end, cand, 14, 14000);
-            if (r.status() == 0) {
-                dNextGoal = cand;
-                dNextPath = r.nodes();
-                autoLog(String.format("DOWSE next route ready: on to %.0f, %.0f (%d points)", cand.x, cand.z, dNextPath.size()));
-                return;
+        if (dNextCands.isEmpty() || client.world == null) return;
+        final Vec3d cand = dNextCands.remove(0);
+        dNextTries++;
+        final RideNav nav = new RideNav(client.world, dNavMargin >= 0 ? dNavMargin : RIDE_MARGIN, dNavHeight > 0 ? dNavHeight : RIDE_HEIGHT,
+            new ArrayList<>(dangerZones(client)), new HashSet<>(dBlocked));
+        nav.budgetMs = 350;
+        dNextFutureGoal = cand;
+        dNextFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            try {
+                return nav.search(end, cand, 14, 14000);
+            } catch (Throwable t) {
+                return new RideNav.Result(2, List.of());
             }
-            dowseBadCells.add(cellKey(cand.x, cand.z));
-        }
+        }, dPlanExec);
     }
 
     /** Searching in circles: the route to the next point of the circle is planned while riding to the current one. */
@@ -7997,7 +8090,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         Vec3d pt = new Vec3d(dSearchCenter.x + Math.cos(ang) * r, end.y, dSearchCenter.z + Math.sin(ang) * r);
         dNextTries++;
         RideNav nav = rideNav(client, player, mount);
-        nav.budgetMs = 150;
+        nav.budgetMs = 25;
         RideNav.Result res = nav.search(end, pt, 8, 9000);
         if (res.status() == 0) {
             dNextGoal = pt;
@@ -8031,7 +8124,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         dPlanGoal = goal;
         dPlanPartial = false;
         RideNav nav = rideNav(client, player, mount);
-        nav.budgetMs = dBigSearch ? 700 : relax ? 350 : 160;
+        nav.budgetMs = dBigSearch ? 250 : relax ? 120 : 60;                       // (a search never holds up the game for long)
         int margin = dNavMargin;
         int height = dNavHeight;
         int maxNodes = dBigSearch ? 70000 : relax ? 22000 : 12000;      // a spot behind something needs a big search to find the way round
@@ -8089,22 +8182,29 @@ public class RadiantAlertClient implements ClientModInitializer {
             return 1;
         }
 
-        // the manoeuvre after hitting something: back up while turning away, then go that way, then plan again
+        // the manoeuvre after hitting something: turn round on the spot to the free direction, then go that way for a moment, then plan again
         if (dUnstickTicks > 0) {
             dUnstickTicks--;
-            boolean backing = dUnstickTicks > 20;
+            Entity mv = mount != null ? mount : player;
             float cy = player.getYaw();
             float dd = MathHelper.wrapDegrees(dUnstickYaw - cy);
-            player.setYaw(cy + MathHelper.clamp(dd * 0.35f, -9.0f, 9.0f));        // quick turns here: it is not running now
-            client.options.forwardKey.setPressed(!backing);
-            client.options.backKey.setPressed(backing);
+            player.setYaw(cy + MathHelper.clamp(dd * 0.4f, -9.0f, 9.0f));          // quick turns here: it is not running now
+            float align = Math.abs(MathHelper.wrapDegrees(dUnstickYaw - mv.getYaw()));
+            if (dUnstickPhase == 0 && (align < 18.0f || dUnstickTicks < 40)) {        // facing the right way (or it took long enough): go
+                dUnstickPhase = 1;
+                dUnstickGo = 24;
+            }
+            boolean go = dUnstickPhase == 1;
+            if (go && --dUnstickGo <= 0) dUnstickTicks = 0;
+            client.options.forwardKey.setPressed(go);
+            client.options.backKey.setPressed(false);
             client.options.leftKey.setPressed(false);
             client.options.rightKey.setPressed(false);
             client.options.sprintKey.setPressed(false);
             client.options.jumpKey.setPressed(false);
             keysHeld = true;
             dFwdPressed = false;
-            if ((dTicks & 1) == 0) trackSample(client, mount != null ? mount : player, base, !backing, false, false, String.format(Locale.ROOT, "phase=%s want=%.0f", backing ? "unstick-back" : "unstick-forward", dUnstickYaw));
+            if ((dTicks & 1) == 0) trackSample(client, mv, base, go, false, false, String.format(Locale.ROOT, "phase=%s want=%.0f", go ? "unstick-go" : "unstick-turn", dUnstickYaw));
             if (dUnstickTicks == 0) {
                 dNeedReplan = true;
                 dReplanIn = 0;
@@ -8172,6 +8272,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         double nextDy = 0;
         double crossTrack = 0;
         double cornerDist = 99;                                       // how far ahead the route turns sharply
+        double farCornerDist = 99, farCornerAng = 0;                  // the first sharp turn of the route, however far: how far, how sharp
         boolean havePath = !direct && !dPath.isEmpty() && dPathIndex < dPath.size();
         if (havePath) {
             int n = dPath.size();
@@ -8206,7 +8307,23 @@ public class RadiantAlertClient implements ClientModInitializer {
             } else {
                 Entity speedOf = mount != null ? mount : player;
                 double bps = Math.hypot(speedOf.getVelocity().x, speedOf.getVelocity().z) * 20.0;          // blocks per second
+                double fcx = bestProj[0], fcz = bestProj[1], along = 0;
+                for (int k = bestI; k + 2 < n && along < 60; k++) {          // the first sharp turn ahead on the route
+                    BlockPos v1 = dPath.get(k + 1), v2 = dPath.get(k + 2);
+                    double v1x = v1.getX() + 0.5, v1z = v1.getZ() + 0.5;
+                    along += Math.hypot(v1x - fcx, v1z - fcz);
+                    double ang = Math.abs(MathHelper.wrapDegrees((float) Math.toDegrees(
+                        Math.atan2(v2.getZ() + 0.5 - v1z, v2.getX() + 0.5 - v1x) - Math.atan2(v1z - fcz, v1x - fcx))));
+                    if (ang > 40) {
+                        farCornerDist = along;
+                        farCornerAng = ang;
+                        break;
+                    }
+                    fcx = v1x;
+                    fcz = v1z;
+                }
                 double rem = MathHelper.clamp(4.5 + bps * 0.7, 5.0, 10.0);                                  // the faster, the further ahead it aims
+                if (farCornerDist > rem + 12) rem = Math.min(16.0, farCornerDist - 6.0);                     // a straight stretch: aim far ahead, no hunting about
                 if (crossTrack > 2.5) rem *= 0.6;
                 double cx = bestProj[0];
                 double cz = bestProj[1];
@@ -8254,7 +8371,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (dNoPathSince == 0) dNoPathSince = nowP;
             if (mount != null && nowP - dNoPathSince > 1500 && !"still".equals(dMode) && !"reward".equals(dMode)) {
                 dNoPathSince = nowP;
-                startUnstick(client, base, mount.getYaw(), "no route from here");
+                startUnstick(client, base, mount.getYaw(), Float.NaN, "no route from here");
                 return result;
             }
             releaseKeys(client);
@@ -8313,7 +8430,7 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dEscapeTrigger = true;
                     dEscapeFromStrikes = dStuckStrikes;
                 }
-                startUnstick(client, base, mount != null ? mount.getYaw() : player.getYaw(), "stuck (" + dStuckStrikes + ")");
+                startUnstick(client, base, mount != null ? mount.getYaw() : player.getYaw(), Float.NaN, "stuck (" + dStuckStrikes + ")");
                 if (dStuckStrikes >= 6) {
                     dStuckStrikes = 0;
                     return 3;
@@ -8326,48 +8443,39 @@ public class RadiantAlertClient implements ClientModInitializer {
         // the camera: toward the point ahead on the route, at a limited turning speed
         float desiredYaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90.0f;
         boolean waterMatters = rewardState != 2 && rewardState != 3;            // (for Zygarde Cells and Cores it goes into water: they are very valuable)
+        final float aimYawRaw = desiredYaw;                                      // straight toward the aim point on the route
+        dAheadD = -1;
         if (mount != null && client.world != null && !direct) {
-            // look ahead along the route for what has to be avoided (a step of two blocks or more, a wall, a tree, water): the cells it
-            // would go through are blocked and the route is planned again; and swerve around what is right ahead, without slowing down
-            double aimDist = Math.hypot(dx, dz);
-            double routeObs = blockedDistance(client.world, base, desiredYaw, Math.min(aimDist, 16.0), waterMatters);
             long nowR = System.currentTimeMillis();
-            double[] ahead = null;
-            if (dTicks % 3 == 0 && !dPath.isEmpty() && nowR >= dRouteScanOffUntil) ahead = routeObstacle(client.world, base, waterMatters);   // the whole route ahead
-            if (ahead != null || (routeObs > 1.5 && !dPath.isEmpty())) {
-                if (nowR - dRouteBlockAt > 1000) {
+            if (dTicks - dAheadTick >= 2) {                                      // what is straight ahead: every other tick is enough
+                dAheadCached = blockedDistance(client.world, base, mount.getYaw(), 20, waterMatters);
+                dAheadTick = dTicks;
+            }
+            dAheadD = dAheadCached;
+            // look along the planned route (not just straight on) for what the plan missed: block it and plan again (at most every 2.5 s)
+            if (dTicks % 4 == 0 && !dPath.isEmpty() && nowR >= dRouteScanOffUntil && nowR - dRouteBlockAt > 2500) {
+                double[] ahead = routeObstacle(client.world, base, waterMatters);
+                if (ahead != null && ahead[0] >= 3.0) {
                     dRouteBlockAt = nowR;
-                    double bx, by, bz, where;
-                    if (ahead != null) {
-                        bx = ahead[1];
-                        by = ahead[2];
-                        bz = ahead[3];
-                        where = ahead[0];
-                    } else {
-                        double ang = Math.toRadians(desiredYaw);
-                        bx = base.x - Math.sin(ang) * routeObs;
-                        by = base.y + 0.05;
-                        bz = base.z + Math.cos(ang) * routeObs;
-                        where = routeObs;
-                    }
-                    dBlocked.add(BlockPos.asLong(MathHelper.floor(bx), MathHelper.floor(by), MathHelper.floor(bz)));
+                    dBlocked.add(BlockPos.asLong(MathHelper.floor(ahead[1]), MathHelper.floor(ahead[2]), MathHelper.floor(ahead[3])));
                     dNeedReplan = true;
                     dReplanIn = 0;
                     if (nowR - dRouteScanWindow > 20000) {
                         dRouteScanWindow = nowR;
                         dRouteScanHits = 0;
                     }
-                    if (++dRouteScanHits > 8) dRouteScanOffUntil = nowR + 20000;     // it keeps finding things: leave it to the swerve for a while
-                    autoLog(String.format("DOWSE something to avoid %.0f blocks ahead on the route (%s) - planning round it", where, ahead != null ? "route scan" : "aim line"));
+                    if (++dRouteScanHits > 6) dRouteScanOffUntil = nowR + 20000;
+                    autoLog(String.format(Locale.ROOT, "DOWSE something to avoid %.0f blocks ahead on the route - planning round it", ahead[0]));
                 }
             }
             double bps0 = Math.hypot(mount.getVelocity().x, mount.getVelocity().z) * 20.0;
-            desiredYaw += obstacleBias(client.world, base, mount.getYaw(), bps0, waterMatters);
+            desiredYaw += obstacleBias(client.world, base, mount.getYaw(), bps0, waterMatters, dAheadD);
         }
         if (mount != null && !direct) desiredYaw += dowseSideBias(client, base, mount.getYaw());   // too close to something at the side: move across a bit
         if (mount != null) {                                           // the wanted heading is smoothed: turns start and end gently
             if (Float.isNaN(dYawFilt)) dYawFilt = desiredYaw;
             dYawFilt += MathHelper.wrapDegrees(desiredYaw - dYawFilt) * 0.25f;
+            dYawFilt = MathHelper.wrapDegrees(dYawFilt);
             desiredYaw = dYawFilt;
         }
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
@@ -8418,19 +8526,18 @@ public class RadiantAlertClient implements ClientModInitializer {
             dMarginBonus = 1;
             dMarginBonusUntil = System.currentTimeMillis() + 90000;
             autoLog(String.format("DOWSE bumped into something at %.1f, %.1f", base.x, base.z));
-            startUnstick(client, base, bodyYaw, "bumped into something");
+            startUnstick(client, base, bodyYaw, aimYawRaw, "bumped into something");
             return result;
         }
 
         // Pressed against something and hardly moving, whether or not the game calls it a collision: back out and turn away. It must never
         // stand there until someone moves it.
-        boolean pressed = forward && ((mover.horizontalCollision && barely)
-            || (mount != null && client.world != null && barely && blockedDistance(client.world, base, bodyYaw, 2.0, waterMatters) > 0));
+        boolean pressed = forward && ((mover.horizontalCollision && barely) || (mount != null && barely && dAheadD > 0 && dAheadD <= 2.0));
         if (pressed) dBlockedTicks++;
         else dBlockedTicks = Math.max(0, dBlockedTicks - 2);
         if (dBlockedTicks > 14 && mount != null) {
             dBlockedTicks = 0;
-            startUnstick(client, base, bodyYaw, "pressed against something");
+            startUnstick(client, base, bodyYaw, aimYawRaw, "pressed against something");
             return result;
         }
 
@@ -8468,12 +8575,13 @@ public class RadiantAlertClient implements ClientModInitializer {
                 dSprinting = false;
                 if (wetD <= Math.max(3.0, bpsNow * 0.45)) {
                     forward = false;
-                    if (dBackTicks == 0) dBackTicks = 12;
                     dNeedReplan = true;
                     dReplanIn = 0;
-                    if (System.currentTimeMillis() - dWetLogAt > 3000) {
+                    if (System.currentTimeMillis() - dWetLogAt > 2000) {
                         dWetLogAt = System.currentTimeMillis();
-                        autoLog(String.format("DOWSE water ahead (%.0f blocks) - braking and planning another way", wetD));
+                        autoLog(String.format(Locale.ROOT, "DOWSE water ahead (%.0f blocks) - turning away", wetD));
+                        startUnstick(client, base, bodyYaw, aimYawRaw, "water ahead");
+                        return result;
                     }
                 }
             }
@@ -8485,7 +8593,40 @@ public class RadiantAlertClient implements ClientModInitializer {
             dSprinting = false;
         }
 
-        dFwdPressed = forward;
+        // Speed: it turns slowly when it is fast (about 35 degrees a second at full speed, 110 standing still), so it slows down in good
+        // time for what is ahead - a wall, a tree, a sharp turn of the route - instead of running into it. Fleeing is not slowed.
+        boolean wantForward = forward;
+        dCapNow = 99;
+        if (mount != null && !fleeing) {
+            double bpsC = Math.hypot(mover.getVelocity().x, mover.getVelocity().z) * 20.0;
+            double vCap = 99;
+            if (dAheadD > 0) vCap = Math.min(vCap, 4.0 + 0.62 * dAheadD);                   // clear for 10 blocks: 10 blocks a second
+            if (farCornerDist < 60) {
+                double cap = cornerCap(farCornerAng);
+                if (cap < bpsC && farCornerDist < (bpsC * bpsC - cap * cap) / 8.0 + 3.0) vCap = Math.min(vCap, cap);
+            }
+            dCapNow = vCap;
+            if (bpsC > vCap + 0.8) dCoast = true;
+            else if (bpsC < vCap - 1.2) dCoast = false;
+            if (dCoast && forward && bpsC > 3.5) {
+                forward = false;                                                             // let it run out of speed
+                sprint = false;
+                dSprinting = false;
+            }
+        } else {
+            dCoast = false;
+        }
+        long nowS = System.currentTimeMillis();
+        if (sprint != dSprintOut) {                                                          // sprint is kept on or off for at least 1.2 s: no flicker
+            if (nowS - dSprintChangeAt < 1200 && forward && !dCoast) {
+                sprint = dSprintOut;
+            } else {
+                dSprintOut = sprint;
+                dSprintChangeAt = nowS;
+            }
+        }
+
+        dFwdPressed = wantForward;
         client.options.forwardKey.setPressed(forward);
         client.options.backKey.setPressed(false);
         client.options.leftKey.setPressed(false);
@@ -8494,8 +8635,8 @@ public class RadiantAlertClient implements ClientModInitializer {
         client.options.jumpKey.setPressed(jump);
         keysHeld = true;
         if ((dTicks & 1) == 0) {
-            trackSample(client, mover, base, forward, sprint, jump, String.format(Locale.ROOT, "err=%.0f want=%.0f cross=%.1f aim=%.1f,%.1f goal=%.1f,%.1f bias=%.0f urg=%.2f stam=%.2f rw=%d",
-                err, desiredYaw, crossTrack, tx, tz, goal.x, goal.z, dObsBias, dObsUrgency, mountStamina, rewardState));
+            trackSample(client, mover, base, forward, sprint, jump, String.format(Locale.ROOT, "err=%.0f want=%.0f cross=%.1f aim=%.1f,%.1f goal=%.1f,%.1f bias=%.0f urg=%.2f ahead=%.1f cap=%.1f coast=%d corner=%.0f@%.0f stam=%.2f rw=%d",
+                err, desiredYaw, crossTrack, tx, tz, goal.x, goal.z, dObsBias, dObsUrgency, dAheadD, dCapNow, dCoast ? 1 : 0, farCornerDist, farCornerAng, mountStamina, rewardState));
         }
         return result;
     }

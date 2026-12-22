@@ -36,6 +36,7 @@ import net.minecraft.screen.slot.Slot;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.client.network.ClientPlayNetworkHandler;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
 import net.minecraft.client.network.PlayerListEntry;
 import net.minecraft.client.network.ServerAddress;
 import net.minecraft.client.network.ServerInfo;
@@ -129,6 +130,7 @@ import java.util.stream.Stream;
  *  (while any automatic feature is on: /feed when hunger is low, /healpokemon when a Pokémon has fainted)
  *  /radiantalert wt           wonder trades one Pokémon (not shiny, radiant, legendary or mythical) every 7.5 minutes; again to stop;
  *                             /radiantalert wt test tries the whole thing once but does NOT click the tick
+ *  /radiantalert playermap    lists every player on the server with where they are (in range: live; else last seen) - also "playermap" in Discord
  *  /radiantalert track        records everything the hunt does (and where it is) in radiantalert-track.txt; again to stop; clear
  *  /radiantalert mention <user id>  that Discord user is @-ed when a shiny / radiant Pokémon spawns or Zygarde Cells / Cores appear
  *  /radiantalert update <channel id>  reports Zygarde Cells / Cores (and their catches) to that Discord channel through the bot;
@@ -532,7 +534,11 @@ public class RadiantAlertClient implements ClientModInitializer {
     private double dAheadD = -1, dAheadCached = -1, dCapNow = 99;      // how far it is clear straight ahead; the speed it may go at
     private boolean dCoast = false, dSprintOut = false;
     private long dSprintChangeAt = 0;
-    private float dObsDir = 0;
+    private float dObsDir = 0, dLockYaw = 0;
+    private boolean dLockSet = false;                     // the straight line it has picked and is holding
+    private static final double PICKUP_3D = 5.3;         // how far (blocks, in a straight line from the rider) a dowsing spot is picked up
+    private final Map<UUID, double[]> playerSeen = new HashMap<>();       // /radiantalert playermap: x, y, z, when - last place each player was seen
+    private final Map<UUID, String> playerSeenDim = new HashMap<>();
     private final java.util.concurrent.ExecutorService dPlanExec = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "radiantalert-planner");
         t.setDaemon(true);
@@ -673,6 +679,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                         ? "Auto-rejoin ON: if the server closes on you (the nightly restart) I'll try to join " + lastServerAddress
                             + " again - after 20 s, then once a minute - and go home when I'm back in."
                         : "Auto-rejoin OFF.");
+                    return 1;
+                }))
+                .then(ClientCommandManager.literal("playermap").executes(ctx -> {
+                    playerMapCommand(MinecraftClient.getInstance());
                     return 1;
                 }))
                 .then(ClientCommandManager.literal("track")
@@ -840,6 +850,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         discordTick(client);
         wtTick(client);
         vitalsTick(client);
+        playerMapTick(client);
         if (scanning || areaZeroMode) scanTick(client);
 
         if (pendingWormhole != null) {
@@ -4282,6 +4293,18 @@ public class RadiantAlertClient implements ClientModInitializer {
                 + (wasActive ? "" : " [not the one we were following]"));
             if (reached) {
                 scanFoundAt = now;                                          // the spot is used up: forget its particle position(s)
+                if (pp0 != null) {                                          // how close it really has to be (for the numbers)
+                    double[] near = null;
+                    double nd = 1e9;
+                    for (double[] e : scanExacts.values()) {
+                        double dd = Math.hypot(Math.hypot(pp0.x - e[0], pp0.z - e[2]), pp0.y - e[1]);
+                        if (dd < nd) { nd = dd; near = e; }
+                    }
+                    if (near != null) {
+                        autoLog(String.format(Locale.ROOT, "DOWSE spot picked up: you %.1f,%.1f,%.1f spot %.1f,%.1f,%.1f horizontal %.1f vertical %.1f straight line %.1f",
+                            pp0.x, pp0.y, pp0.z, near[0], near[1], near[2], Math.hypot(pp0.x - near[0], pp0.z - near[2]), near[1] - pp0.y, nd));
+                    }
+                }
                 if (pp0 != null) scanExacts.values().removeIf(e -> Math.hypot(pp0.x - e[0], pp0.z - e[2]) < 9);
                 scanSay(client, "The bar is gone - you've reached the spot.");
             } else if (vanished) {
@@ -5228,6 +5251,97 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
+    // ============================== Player map ==============================
+    //
+    // /radiantalert playermap (and "playermap" in Discord) lists every player on the server with where they are. The game only tells a
+    // client where players are while they are close enough to be loaded (about the render distance), so: players in range are shown live,
+    // the others with the last place this client saw them (and how long ago), and the rest as online with no known place.
+
+    private long playerMapAt = 0;
+
+    private void playerMapTick(MinecraftClient client) {
+        if (client.world == null || client.player == null) return;
+        long now = System.currentTimeMillis();
+        if (now - playerMapAt < 1000) return;
+        playerMapAt = now;
+        String dim = client.world.getRegistryKey().getValue().toString();
+        for (AbstractClientPlayerEntity p : client.world.getPlayers()) {
+            playerSeen.put(p.getUuid(), new double[]{p.getX(), p.getY(), p.getZ(), now});
+            playerSeenDim.put(p.getUuid(), dim);
+        }
+    }
+
+    private static String shortDim(String dim) {
+        int i = dim == null ? -1 : dim.indexOf(':');
+        return dim == null ? "?" : i >= 0 ? dim.substring(i + 1) : dim;
+    }
+
+    /** Must run on the game thread. */
+    private String buildPlayerMap(MinecraftClient client) {
+        if (client.player == null || client.world == null || client.getNetworkHandler() == null) return "Not in a world.";
+        long now = System.currentTimeMillis();
+        String server = client.getCurrentServerEntry() != null ? client.getCurrentServerEntry().address : "this server";
+        String curDim = client.world.getRegistryKey().getValue().toString();
+        Set<UUID> live = new HashSet<>();
+        for (AbstractClientPlayerEntity p : client.world.getPlayers()) live.add(p.getUuid());
+        List<String[]> rows = new ArrayList<>();                     // {group, name, text}
+        int located = 0;
+        for (PlayerListEntry e : client.getNetworkHandler().getPlayerList()) {
+            UUID id = e.getProfile().getId();
+            String name = e.getProfile().getName();
+            double[] seen = playerSeen.get(id);
+            if (id.equals(client.player.getUuid())) {
+                Vec3d me = client.player.getPos();
+                rows.add(new String[]{"0", name, String.format(Locale.ROOT, "%s (you): %.0f, %.0f, %.0f (%s)", name, me.x, me.y, me.z, shortDim(curDim))});
+                located++;
+            } else if (live.contains(id) && seen != null) {
+                double d = Math.hypot(seen[0] - client.player.getX(), seen[2] - client.player.getZ());
+                rows.add(new String[]{"1", name, String.format(Locale.ROOT, "%s: %.0f, %.0f, %.0f (%s) - %.0f blocks away", name, seen[0], seen[1], seen[2], shortDim(curDim), d)});
+                located++;
+            } else if (seen != null) {
+                long mins = Math.max(0, (now - (long) seen[3]) / 60000);
+                rows.add(new String[]{"2", name, String.format(Locale.ROOT, "%s: last seen %.0f, %.0f, %.0f (%s) %s ago", name, seen[0], seen[1], seen[2], shortDim(playerSeenDim.get(id)),
+                    mins < 1 ? "under a minute" : mins + " min")});
+                located++;
+            } else {
+                rows.add(new String[]{"3", name, name + ": online, no known place (never in range)"});
+            }
+        }
+        rows.sort((a, b) -> a[0].equals(b[0]) ? a[1].compareToIgnoreCase(b[1]) : a[0].compareTo(b[0]));
+        StringBuilder sb = new StringBuilder("PLAYER MAP - " + server + ": " + rows.size() + " online, " + located + " with a known place\n");
+        for (String[] r : rows) sb.append(r[2]).append('\n');
+        return sb.toString();
+    }
+
+    private static List<String> chunkLines(String text, int max) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        for (String line : text.split("\n")) {
+            if (cur.length() + line.length() + 1 > max && cur.length() > 0) {
+                out.add(cur.toString());
+                cur.setLength(0);
+            }
+            cur.append(line).append('\n');
+        }
+        if (cur.length() > 0) out.add(cur.toString());
+        return out;
+    }
+
+    private void playerMapCommand(MinecraftClient client) {
+        String text = buildPlayerMap(client);
+        if (updateEnabled && !updateChannel.isEmpty()) {
+            for (String part : chunkLines(text, 1800)) discordUpdate(part);
+            say(client, "Player map sent to Discord (" + text.split("\n")[0].replace("PLAYER MAP - ", "") + ").");
+        } else {
+            int n = 0;
+            for (String line : text.split("\n")) {
+                if (n++ >= 30) break;
+                say(client, line);
+            }
+            say(client, "(Set /radiantalert update <channel id> and the Discord bot to have it sent to Discord.)");
+        }
+    }
+
     // ============================== Hunger and fainted Pokémon ==============================
     //
     // While any automatic feature is on: when the hunger bar gets low it sends /feed, and when a party Pokémon has fainted it sends
@@ -5246,10 +5360,12 @@ public class RadiantAlertClient implements ClientModInitializer {
         vitalsAt = now;
         if (!player.isAlive() || client.currentScreen != null) return;
 
-        if (player.getHungerManager().getFoodLevel() <= FEED_BELOW && now - lastFeedAt > 30000) {
+        float hp = player.getHealth();
+        int food = player.getHungerManager().getFoodLevel();
+        if ((food <= 0 || hp < 10.0f) && now - lastFeedAt > 30000) {                // an empty hunger bar, or less than 5 hearts
             lastFeedAt = now;
             player.networkHandler.sendChatCommand("feed");
-            autoLog("VITALS hunger is low (" + player.getHungerManager().getFoodLevel() + "/20) - sent /feed");
+            autoLog(String.format(Locale.ROOT, "VITALS %s - sent /feed", food <= 0 ? "the hunger bar is empty" : "less than 5 hearts (" + hp / 2 + ")"));
         }
 
         if (now - lastHealAt > 20000 && reviveStage == 0 && !inCobblemonBattle()) {
@@ -5474,8 +5590,10 @@ public class RadiantAlertClient implements ClientModInitializer {
         dNeedReplan = true;
         dReplanIn = 0;
         dBlockedTicks = 0;
-        autoLog(String.format(Locale.ROOT, "DOWSE %s - turning on the spot to %.0f (free for %.0f blocks), time %d", why, dUnstickYaw, Math.min(bestFreeAny, 13), dUnstickCount));
-        trackIncident(client, why, base, headYaw);
+        if (!why.startsWith("water")) {                                            // (water is fine: not reported)
+            autoLog(String.format(Locale.ROOT, "DOWSE %s - turning on the spot to %.0f (free for %.0f blocks), time %d", why, dUnstickYaw, Math.min(bestFreeAny, 13), dUnstickCount));
+            trackIncident(client, why, base, headYaw);
+        }
     }
 
     // ============================== Ad: remembered in a file ==============================
@@ -6062,6 +6180,12 @@ public class RadiantAlertClient implements ClientModInitializer {
                 }));
             } else if (cmd.equals("baltop")) {
                 discordWork.execute(() -> run("baltop", () -> baltop(channel)));
+            } else if (cmd.equals("playermap")) {
+                discordWork.execute(() -> run("playermap", () -> {
+                    String text = onGameThread(() -> buildPlayerMap(MinecraftClient.getInstance()), 5000);
+                    for (String part : chunkLines(text, 1800)) send(channel, part);
+                    return null;
+                }));
             }
         }
 
@@ -7066,10 +7190,10 @@ public class RadiantAlertClient implements ClientModInitializer {
                 for (double side : sides) {
                     int x = MathHelper.floor(cx + px * side), z = MathHelper.floor(cz + pz * side);
                     if (solidish(world, x, y + 1, z) || solidish(world, x, y + 2, z) || solidish(world, x, y + 3, z)) {
-                        return new double[]{along + t, cx, y, cz};
+                        return new double[]{along + t, cx, y, cz, 0};
                     }
                     if (waterCounts && (!world.getFluidState(new BlockPos(x, y, z)).isEmpty() || !world.getFluidState(new BlockPos(x, y - 1, z)).isEmpty())) {
-                        return new double[]{along + t, cx, y, cz};
+                        return new double[]{along + t, cx, y, cz, 1};      // water
                     }
                 }
             }
@@ -7115,6 +7239,13 @@ public class RadiantAlertClient implements ClientModInitializer {
             dObsUrgency *= 0.85f;
         }
         return dObsBias;
+    }
+
+    /** How fast (degrees a second) the mount can turn at this speed (blocks a second): 110 standing, still 85 at 15, only about 38 flat out. */
+    private static double turnRateAt(double bps) {
+        if (bps <= 10) return 110;
+        if (bps <= 15) return 110 - 25 * (bps - 10) / 5.0;
+        return Math.max(35.0, 85 - 47 * (bps - 15) / 4.5);
     }
 
     /** The speed (blocks a second) it can take a turn of this many degrees at: the faster it goes, the wider it turns. */
@@ -7327,6 +7458,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         dowseSpotWaitSince = 0;
         dFrozenWindows = 0;
         dRemountTrigger = false;
+        dLockSet = false;
         dNextFuture = null;
         dNextFutureGoal = null;
         dCoast = false;
@@ -7564,7 +7696,10 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         // what to head for: the closest exact spawn spot, else circling where the bar pointed to, else where the bar says it is,
         // else the bar's levels, else exploring. Whatever it was running to before is dropped at once.
-        PokemonEntity threat = nearestThreat(client, base);        // an Alpha / a Paradox with no spoon for it: getting away comes first
+        PokemonEntity threat0 = nearestThreat(client, base);       // an Alpha / a Paradox with no spoon for it: getting away comes first...
+        boolean ignoreDanger = scanExact != null || (barOn && est != null) || rewardState != 0 || !rewardQueue.isEmpty();   // ...but not on the way to a dowsing spot or a Zygarde
+        PokemonEntity threat = ignoreDanger ? null : threat0;
+        if (ignoreDanger) fleeing = false;
         String mode;
         if (threat != null) mode = "flee";
         else if (rewardState != 0 || !rewardQueue.isEmpty()) mode = "reward";           // the spot's reward: cells to collect, a Core to catch
@@ -7670,7 +7805,10 @@ public class RadiantAlertClient implements ClientModInitializer {
             dPlanTight = true;
             dSearchUntil = 0;
             double dSpotNow = Math.hypot(base.x - scanExact.x, base.z - scanExact.z);
-            double dSpotDy = Math.abs(scanExact.y - base.y);
+            // heights are measured from the rider (the pick-up is measured from you, who sit well above the mount's feet), not the mount
+            double dyUp = scanExact.y - player.getY();                           // positive: the spot is above you
+            double dSpotDy = Math.abs(dyUp);
+            double d3 = Math.hypot(dSpotNow, dyUp);
             // The spot is above it and it cannot get up there: jump for it (about 2 blocks; the jump key is held until the mount leaves the
             // ground), even if it cannot stay up. Only for this.
             if (mount != null) {
@@ -7679,17 +7817,17 @@ public class RadiantAlertClient implements ClientModInitializer {
                     dJumpCooldownUntil = now + 2500;
                 }
                 if (!dJumpHold && now >= dJumpCooldownUntil && dJumpTries < 8 && mount.isOnGround() && scanBarActive
-                        && dSpotNow < 5.5 && scanExact.y - base.y >= 2.5) {
+                        && dSpotNow < 5.5 && dyUp >= 1.5 && d3 > PICKUP_3D - 0.3) {
                     dJumpHold = true;
                     dJumpHoldStart = now;
                     dJumpTries++;
-                    autoLog(String.format("DOWSE jumping for the spot (try %d): it is %.1f blocks up, %.1f away", dJumpTries, scanExact.y - base.y, dSpotNow));
+                    autoLog(String.format("DOWSE jumping for the spot (try %d): it is %.1f blocks above you, %.1f away, %.1f in a straight line", dJumpTries, dyUp, dSpotNow, d3));
                 }
             }
-            if (dSpotNow < 6 && dSpotDy > (dJumpTries < 8 && scanExact.y > base.y ? 8.5 : 6.5)) {          // right under / over it, but too far up or down to pick it up
+            if (dSpotNow < 4 && dSpotDy > (dJumpTries < 8 && dyUp > 0 ? PICKUP_3D + 2.2 : PICKUP_3D)) {          // right under / over it, but too far up or down to pick it up
                 if (dTooHighSince == 0) dTooHighSince = now;
                 else if (now - dTooHighSince > 2500) {
-                    dowseIgnoreSpot(client, "it is " + Math.round(dSpotDy) + " blocks " + (scanExact.y > base.y ? "above" : "below") + " me");
+                    dowseIgnoreSpot(client, "it is " + Math.round(dSpotDy) + " blocks " + (dyUp > 0 ? "above" : "below") + " me");
                     dTooHighSince = 0;
                     return;
                 }
@@ -7930,6 +8068,12 @@ public class RadiantAlertClient implements ClientModInitializer {
                     }
                 } else {                                                     // at the spot: the pickup happens by itself
                     if (dowseSpotWaitSince == 0) dowseSpotWaitSince = now;
+                    double hA = Math.hypot(base.x - goal.x, base.z - goal.z);
+                    double dyA = goal.y - player.getY();
+                    if (hA < 3.5 && dyA < -1.0 && Math.hypot(hA, dyA) > PICKUP_3D) {       // right over it, and too far down to pick it up
+                        dowseIgnoreSpot(client, "it is " + Math.round(-dyA) + " blocks below me");
+                        return;
+                    }
                     if (now - dowseSpotWaitSince > 8000) {                                   // it would have been picked up by now
                         dowseSpotWaitSince = 0;
                         double hNow = Math.hypot(base.x - goal.x, base.z - goal.z);
@@ -8324,6 +8468,8 @@ public class RadiantAlertClient implements ClientModInitializer {
                 }
                 double rem = MathHelper.clamp(4.5 + bps * 0.7, 5.0, 10.0);                                  // the faster, the further ahead it aims
                 if (farCornerDist > rem + 12) rem = Math.min(16.0, farCornerDist - 6.0);                     // a straight stretch: aim far ahead, no hunting about
+                rem += Math.min(7.0, bps * 0.36);                                                            // beyond where it will be in a moment
+                rem = Math.max(rem, Math.min(18.0, 0.6 * bps / Math.toRadians(turnRateAt(bps))));            // never inside its own turning circle
                 if (crossTrack > 2.5) rem *= 0.6;
                 double cx = bestProj[0];
                 double cz = bestProj[1];
@@ -8378,8 +8524,24 @@ public class RadiantAlertClient implements ClientModInitializer {
             return result;
         }
         dNoPathSince = 0;
-        double dx = tx - base.x;
-        double dz = tz - base.z;
+        // Where it will be in a moment: it keeps its speed while it turns, so the heading is worked out from there. Then it starts turning
+        // in time, and does not run away from its aim point.
+        double predX = base.x, predZ = base.z;
+        if (mount != null) {
+            double pvx = mount.getVelocity().x * 20.0, pvz = mount.getVelocity().z * 20.0;
+            double pspd = Math.hypot(pvx, pvz);
+            if (pspd > 2.0) {
+                double leadB = Math.min(12.0, pspd * 0.6);
+                predX += pvx / pspd * leadB;
+                predZ += pvz / pspd * leadB;
+                if (Math.hypot(tx - base.x, tz - base.z) < leadB + 2.0) {          // the aim point is nearer than that: from where it is
+                    predX = base.x;
+                    predZ = base.z;
+                }
+            }
+        }
+        double dx = tx - predX;
+        double dz = tz - predZ;
         if (Math.hypot(dx, dz) < 0.6) {                                // the aim point is right on top of the mount: aim at the goal, or keep the heading
             double gdx = goal.x - base.x;
             double gdz = goal.z - base.z;
@@ -8465,30 +8627,37 @@ public class RadiantAlertClient implements ClientModInitializer {
                         dRouteScanHits = 0;
                     }
                     if (++dRouteScanHits > 6) dRouteScanOffUntil = nowR + 20000;
-                    autoLog(String.format(Locale.ROOT, "DOWSE something to avoid %.0f blocks ahead on the route - planning round it", ahead[0]));
+                    if (ahead[4] == 0) autoLog(String.format(Locale.ROOT, "DOWSE something to avoid %.0f blocks ahead on the route - planning round it", ahead[0]));
                 }
             }
             double bps0 = Math.hypot(mount.getVelocity().x, mount.getVelocity().z) * 20.0;
             desiredYaw += obstacleBias(client.world, base, mount.getYaw(), bps0, waterMatters, dAheadD);
         }
         if (mount != null && !direct) desiredYaw += dowseSideBias(client, base, mount.getYaw());   // too close to something at the side: move across a bit
-        if (mount != null) {                                           // the wanted heading is smoothed: turns start and end gently
-            if (Float.isNaN(dYawFilt)) dYawFilt = desiredYaw;
-            dYawFilt += MathHelper.wrapDegrees(desiredYaw - dYawFilt) * 0.25f;
-            dYawFilt = MathHelper.wrapDegrees(dYawFilt);
-            desiredYaw = dYawFilt;
+        // One straight line at a time: the heading it goes in is only changed when the wanted one has moved well away from it (a turn), or
+        // it has drifted off the route. Between turns it holds the line, so it does not turn all the time.
+        double bpsK = mount != null ? Math.hypot(mount.getVelocity().x, mount.getVelocity().z) * 20.0 : 0;
+        if (mount != null && !direct) {
+            float thr = 8.0f + 0.6f * (float) bpsK;
+            if (!dLockSet || Math.abs(MathHelper.wrapDegrees(desiredYaw - dLockYaw)) > thr || crossTrack > 3.0) {
+                dLockYaw = desiredYaw;
+                dLockSet = true;
+            }
+            desiredYaw = dLockYaw;
+        } else {
+            dLockSet = false;
         }
         float bodyYaw = mount != null ? mount.getYaw() : player.getYaw();
         float err = MathHelper.wrapDegrees(desiredYaw - bodyYaw);
-        // The camera steers the mount, but it never gets far ahead of the mount's own heading (40 degrees, 30 while sprinting) and it
-        // turns gently (3 degrees a tick at most): the mount takes wide, smooth turns instead of spinning round its aim point.
+        // The camera steers the mount, and the mount can only turn so fast: about 110 degrees a second standing still, much less at speed.
+        // So the camera is only asked for what the mount can do at its speed - sharp turns only when it is nearly still.
         float curYaw = player.getYaw();
-        // (the closer something is ahead, the further the camera may lead and the faster it turns: sharper turns when they are needed)
-        float lead = (dSprinting ? 20.0f : 28.0f) + 35.0f * dObsUrgency;
-        float rate = 2.2f + 3.3f * dObsUrgency;
+        boolean inPlace = bpsK < 3.0;
+        float rate = inPlace ? 9.0f : (float) Math.max(1.5, turnRateAt(bpsK) / 20.0 * 1.1);        // degrees a tick the camera may turn
+        float lead = inPlace ? 90.0f : (float) Math.max(18.0, turnRateAt(bpsK) * 0.45);            // how far ahead of the mount it may point
         float camTarget = mount != null ? bodyYaw + MathHelper.clamp(err, -lead, lead) : desiredYaw;
         float delta = MathHelper.wrapDegrees(camTarget - curYaw);
-        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.15f + 0.25f * dObsUrgency : 0.3f), mount != null ? -rate : -5.0f, mount != null ? rate : 5.0f));
+        player.setYaw(curYaw + MathHelper.clamp(delta * (mount != null ? 0.35f : 0.3f), mount != null ? -rate : -5.0f, mount != null ? rate : 5.0f));
         player.setPitch(MathHelper.lerp(0.3f, player.getPitch(), 8.0f));
         if (Math.abs(err) < 80) dAlignTicks = 0;
         else dAlignTicks++;
@@ -8573,16 +8742,12 @@ public class RadiantAlertClient implements ClientModInitializer {
             if (wetD > 0) {
                 sprint = false;
                 dSprinting = false;
-                if (wetD <= Math.max(3.0, bpsNow * 0.45)) {
-                    forward = false;
+                if (wetD <= 2.0 && System.currentTimeMillis() - dWetLogAt > 2000) {       // about to go in: turn away (the swerve and the speed limit did the rest)
+                    dWetLogAt = System.currentTimeMillis();
                     dNeedReplan = true;
                     dReplanIn = 0;
-                    if (System.currentTimeMillis() - dWetLogAt > 2000) {
-                        dWetLogAt = System.currentTimeMillis();
-                        autoLog(String.format(Locale.ROOT, "DOWSE water ahead (%.0f blocks) - turning away", wetD));
-                        startUnstick(client, base, bodyYaw, aimYawRaw, "water ahead");
-                        return result;
-                    }
+                    startUnstick(client, base, bodyYaw, aimYawRaw, "water ahead");
+                    return result;
                 }
             }
         }

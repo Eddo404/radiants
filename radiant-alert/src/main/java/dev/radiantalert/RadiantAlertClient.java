@@ -534,6 +534,15 @@ public class RadiantAlertClient implements ClientModInitializer {
     private double dAheadD = -1, dAheadCached = -1, dCapNow = 99;      // how far it is clear straight ahead; the speed it may go at
     private boolean dCoast = false, dSprintOut = false;
     private long dSprintChangeAt = 0;
+    private float dWaterBias = 0, dWaterDir = 1;
+    private long dForgetAt = 0, radiantRecallAt = 0, pendingRadiantAt = 0;
+    private PokemonEntity pendingRadiant = null;           // Area Zero: a radiant to get off Ursaluna and catch
+    private boolean premiumOnly = false, pauseWasOn = false;   // only Master / Ancient Origin balls; the pause-on-lost-focus setting was on
+    private static final java.util.concurrent.ExecutorService LOG_IO = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "radiantalert-logs");
+        t.setDaemon(true);
+        return t;
+    });
     private float dObsDir = 0, dLockYaw = 0;
     private boolean dLockSet = false;                     // the straight line it has picked and is holding
     private static final double PICKUP_3D = 5.3;         // how far (blocks, in a straight line from the rider) a dowsing spot is picked up
@@ -851,6 +860,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         wtTick(client);
         vitalsTick(client);
         playerMapTick(client);
+        focusTick(client);
         if (scanning || areaZeroMode) scanTick(client);
 
         if (pendingWormhole != null) {
@@ -969,7 +979,7 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
 
             // a wild Paradox Pokémon: right-click with the Alakazam spoon if one is in a hand (once per Pokémon)
-            boolean catchTarget = autoCatchEnabled && (pokemon.getShiny() || hasAspect(pokemon, "radiant"));   // (not catching: nothing is a target)
+            boolean catchTarget = (autoCatchEnabled && (pokemon.getShiny() || hasAspect(pokemon, "radiant"))) || (areaZeroMode && hasAspect(pokemon, "radiant"));
             if ((areaZeroMode || autoCatchEnabled) && !catchTarget && isAlphaOrParadox(e) && dangerSeen.add(e.getUuid())) {
                 dangerMons.put(e.getUuid(), e);                              // a danger to the rider: it is kept away from
                 autoLog("DANGER a wild " + pokemon.getSpecies().getName() + " (" + (PARADOX_SPECIES.contains(normalizedName(pokemon)) ? "Paradox" : "Alpha")
@@ -990,7 +1000,12 @@ public class RadiantAlertClient implements ClientModInitializer {
                 it.remove();
                 if (alerted.add(e.getUuid())) {
                     announce(client, e, radiant, shiny, watched);
-                    if ((radiant || shiny) && canStartTask()) {
+                    if (areaZeroMode && radiant) {                       // Area Zero: get off Ursaluna and catch it
+                        pendingRadiant = e;
+                        pendingRadiantAt = System.currentTimeMillis();
+                        radiantRecallAt = 0;
+                        say(client, "A Radiant showed up - getting off Ursaluna to catch it with a Master / Ancient Origin Ball.");
+                    } else if ((radiant || shiny) && canStartTask()) {
                         if (autoCatchEnabled && System.currentTimeMillis() >= clearBlockUntil) {
                             retryAttempts = 0;
                             if (task == Task.DOWSE) stopDowse(client, "A shiny / radiant showed up - catching it first.");
@@ -1510,6 +1525,7 @@ public class RadiantAlertClient implements ClientModInitializer {
 
     private void startCatch(MinecraftClient client, PokemonEntity e, boolean radiant) {
         coreCatch = false;
+        premiumOnly = false;
         beginCatch(client, e, radiant, false);
     }
 
@@ -1522,8 +1538,9 @@ public class RadiantAlertClient implements ClientModInitializer {
         beginCatch(client, e, false, false);
         if (task == Task.CATCH && target == e) {
             Pokemon pk = e.getPokemon();
-            allowPremiumBalls = pk.getShiny() || hasAspect(pk, "radiant") || clearWarningActive();
-            allowMasterLast = !allowPremiumBalls;
+            allowPremiumBalls = true;                                  // a Core: a Master / Ancient Origin Ball, straight away
+            allowMasterLast = false;
+            premiumOnly = true;
             autoLog("CATCH Zygarde Core: premium balls now=" + allowPremiumBalls);
         } else {
             coreCatch = false;
@@ -1732,6 +1749,16 @@ public class RadiantAlertClient implements ClientModInitializer {
             return -1;
         }
         boolean premium = allowPremiumBalls || (coreCatch && clearWarningActive());   // (a clear-up announced during the catch: use the big balls now)
+        if (premiumOnly) {                                              // only Master / Ancient Origin (a radiant in Area Zero, a Core)
+            for (String wanted : BALLS_RADIANT.subList(0, 2)) {
+                for (int i = 0; i < 36; i++) {
+                    ItemStack s = player.getInventory().getStack(i);
+                    if (!s.isEmpty() && Registries.ITEM.getId(s.getItem()).toString().equals(wanted)) return i;
+                }
+            }
+            premiumOnly = false;
+            discordUpdate("No Master or Ancient Origin Ball left - using the next best ball.", true);
+        }
         List<String> order = premium ? BALLS_RADIANT : BALLS_SHINY;
         for (String wanted : order) {
             for (int i = 0; i < 36; i++) {
@@ -1881,6 +1908,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         noHomeOnStop = false;
         ubCatch = false;
         coreCatch = false;
+        premiumOnly = false;
         killMode = false;
         battleFirst = false;
         battleStarted = false;
@@ -5251,6 +5279,18 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
     }
 
+    /** While anything automatic is on, clicking away from the window must not open the game menu (that froze the mod). */
+    private void focusTick(MinecraftClient client) {
+        boolean automating = areaZeroMode || autoCatchEnabled || autoWormholeEnabled || autoCleanEnabled || autoHoopaEnabled || wtEnabled || adEnabled;
+        if (automating && client.options.pauseOnLostFocus) {
+            client.options.pauseOnLostFocus = false;
+            pauseWasOn = true;
+        } else if (!automating && pauseWasOn) {
+            client.options.pauseOnLostFocus = true;
+            pauseWasOn = false;
+        }
+    }
+
     // ============================== Player map ==============================
     //
     // /radiantalert playermap (and "playermap" in Discord) lists every player on the server with where they are. The game only tells a
@@ -5404,6 +5444,10 @@ public class RadiantAlertClient implements ClientModInitializer {
     private static final String TRACK_FILE = "radiantalert-track.txt";
 
     private void trackWrite(String line) {
+        LOG_IO.execute(() -> trackWriteNow(line));
+    }
+
+    private void trackWriteNow(String line) {
         try {
             Path dir = FabricLoader.getInstance().getGameDir();
             Path f = dir.resolve(TRACK_FILE);
@@ -6867,6 +6911,30 @@ public class RadiantAlertClient implements ClientModInitializer {
         return any;
     }
 
+    /** Gets the Zygarde Cube out of your hands (it gets in the way of the shoulder and ride wheel). True if it moved something. */
+    private boolean stowCube(MinecraftClient client, ClientPlayerEntity player) {
+        boolean changed = false;
+        if (isZygardeCube(player.getMainHandStack())) {
+            int pick = -1;
+            for (int i = 0; i < 9 && pick < 0; i++) if (player.getInventory().getStack(i).isEmpty()) pick = i;
+            for (int i = 0; i < 9 && pick < 0; i++) if (!isZygardeCube(player.getInventory().getStack(i))) pick = i;
+            if (pick >= 0) {
+                player.getInventory().selectedSlot = pick;
+                changed = true;
+            }
+        }
+        if (isZygardeCube(player.getOffHandStack()) && client.interactionManager != null) {
+            for (int i = 9; i < 36; i++) {
+                if (player.getInventory().getStack(i).isEmpty()) {
+                    client.interactionManager.clickSlot(player.playerScreenHandler.syncId, i, 40, SlotActionType.SWAP, player);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        return changed;
+    }
+
     /** The same message as pressing R for Ursaluna: it goes back into its ball (and you are off it). */
     private void recallRideMon() {
         try {
@@ -7275,8 +7343,9 @@ public class RadiantAlertClient implements ClientModInitializer {
             for (double side : new double[]{0.0, -1.0, 1.0}) {
                 int x = MathHelper.floor(from.x + fx * d + px * side);
                 int z = MathHelper.floor(from.z + fz * d + pz * side);
-                for (int dy = -2; dy <= 0; dy++) {
+                for (int dy = 0; dy >= -6; dy--) {                       // down to the first ground: water lower down counts too
                     if (!world.getFluidState(new BlockPos(x, y0 + dy, z)).isEmpty()) return d;
+                    if (solidish(world, x, y0 + dy, z)) break;
                 }
             }
         }
@@ -7313,6 +7382,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         dSpotGiveUps = 0;
         dDirectUntil = 0;
         autoLog("DOWSE cannot get to the spot at " + (spot == null ? "?" : xyz(spot)) + " (" + why + ") - ignoring it and looking for another");
+        discordUpdate("I could not reach the dowsing spot" + (spot == null ? "" : " at " + xyz(spot)) + ": " + why + ".", true);
     }
 
     /** Is the mount lower than the ground around it (most of the squares 2.5 blocks away are a block or more higher)? */
@@ -7528,6 +7598,12 @@ public class RadiantAlertClient implements ClientModInitializer {
             autoLog(String.format("DOWSE new exploring centre %.0f, %.0f", base.x, base.z));
         }
         if (dTicks % 20 == 0) dowseVisited.add(cellKey(base.x, base.z));
+        if (now - dForgetAt > 180000) {                     // blocked squares and failed goals are only remembered for 3 minutes
+            dForgetAt = now;
+            dBlocked.clear();
+            dowseBadCells.clear();
+        }
+        if (rewardState != 2) stowCube(client, player);     // the Zygarde Cube is only held to collect cells
 
         // the player is driving (a movement key is held): hands off for a few seconds, nothing is taken back
         if (userSteering(client)) {
@@ -7633,7 +7709,26 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
 
         // Ursaluna: the hunt is never done on foot - throw it out nearby and get on, again and again until riding
-        if (!dowseRideDisabled && mount == null && rewardState != 2 && rewardState != 3) {      // (not while Zygarde Cells / Cores are being dealt with: that is done on foot)
+        if (pendingRadiant != null) {                       // a radiant to catch: off Ursaluna first, then throw
+            if (pendingRadiant.isRemoved() || now - pendingRadiantAt > 180000) {
+                pendingRadiant = null;
+            } else if (mount != null) {
+                releaseKeys(client);
+                if (now - radiantRecallAt > 3000) {
+                    radiantRecallAt = now;
+                    recallRideMon();
+                }
+                return;
+            } else {
+                PokemonEntity r = pendingRadiant;
+                pendingRadiant = null;
+                stopDowse(client, "");
+                startCatch(client, r, true);
+                if (task == Task.CATCH) premiumOnly = true;
+                return;
+            }
+        }
+        if (!dowseRideDisabled && mount == null && pendingRadiant == null && rewardState != 2 && rewardState != 3) {      // (not while Zygarde Cells / Cores are being dealt with: that is done on foot)
             releaseKeys(client);
             if (now >= dowseRideRetryAt) {
                 dowseRideRetryAt = now + 4000;
@@ -8275,7 +8370,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         RideNav.Result r = nav.search(base, goal, goalRadius, maxNodes);
         dLastExhausted = nav.exhausted;
         boolean holeSuspect = nav.startNotFound || nav.startSnappedUp;
-        for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= 0; m2--) {
+        for (int m2 = margin - 1; relax && mount != null && r.status() == 2 && m2 >= Math.max(0, margin - 1); m2--) {   // one retry with less room
             RideNav tighter = new RideNav(client.world, m2, height, dangerZones(client), new HashSet<>(dBlocked));
             tighter.budgetMs = nav.budgetMs;
             r = tighter.search(base, goal, goalRadius, maxNodes);
@@ -8340,6 +8435,10 @@ public class RadiantAlertClient implements ClientModInitializer {
             }
             boolean go = dUnstickPhase == 1;
             if (go && --dUnstickGo <= 0) dUnstickTicks = 0;
+            if (go && client.world != null && wetDistance(client.world, base, mv.getYaw(), 3.0) > 0) {      // never on into water
+                go = false;
+                dUnstickTicks = 0;
+            }
             client.options.forwardKey.setPressed(go);
             client.options.backKey.setPressed(false);
             client.options.leftKey.setPressed(false);
@@ -8379,7 +8478,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         boolean direct = directRadius > 0 && toGoal < directRadius;
         if (direct && client.world != null && rewardState != 2 && rewardState != 3) {      // never straight at the goal across water (Zygarde Cells / Cores excepted)
             float toGoalYaw = (float) Math.toDegrees(Math.atan2(-(goal.x - base.x), goal.z - base.z));
-            if (!wetAtFeet(client.world, base) && wetDistance(client.world, base, toGoalYaw, Math.min(toGoal, 14.0)) > 0) direct = false;
+            if (!wetAtFeet(client.world, base) && wetDistance(client.world, base, toGoalYaw, Math.min(toGoal, 40.0)) > 0) direct = false;
         }
         if (direct) {
             dPath = List.of();
@@ -8631,6 +8730,19 @@ public class RadiantAlertClient implements ClientModInitializer {
                 }
             }
             double bps0 = Math.hypot(mount.getVelocity().x, mount.getVelocity().z) * 20.0;
+            if (waterMatters && dTicks % 2 == 0) {                           // water: seen from far off, and steered away from hard
+                double reachW = MathHelper.clamp(8.0 + bps0 * 1.3, 8.0, 34.0);
+                if (wetDistance(client.world, base, mount.getYaw(), reachW) > 0) {
+                    double wl = wetDistance(client.world, base, mount.getYaw() - 45, reachW);
+                    double wr = wetDistance(client.world, base, mount.getYaw() + 45, reachW);
+                    if (Math.abs(dWaterBias) < 3.0f) dWaterDir = (wr < 0 || (wl > 0 && wr > wl)) ? 1.0f : -1.0f;
+                    dWaterBias = MathHelper.clamp(dWaterBias + dWaterDir * 8.0f, -60.0f, 60.0f);
+                    dLockSet = false;
+                } else {
+                    dWaterBias *= 0.85f;
+                }
+            }
+            desiredYaw += dWaterBias;
             desiredYaw += obstacleBias(client.world, base, mount.getYaw(), bps0, waterMatters, dAheadD);
         }
         if (mount != null && !direct) desiredYaw += dowseSideBias(client, base, mount.getYaw());   // too close to something at the side: move across a bit
@@ -8663,8 +8775,11 @@ public class RadiantAlertClient implements ClientModInitializer {
         else dAlignTicks++;
         // Only when it must get away from something or get to a dowsing spot does it stop and turn: otherwise it keeps its speed and
         // takes a big turn.
+        // Riding around with nothing to go for drives like getting away from an Alpha: flat out, at a steady speed. Going for a dowsing
+        // spot is the precise way (slowing down in time, stopping to turn when it has to).
+        boolean cruise = fleeing || (mount != null && ("wander".equals(dMode) || "return".equals(dMode)));
         boolean freeFlow = mount != null && !fleeing && !direct && !"spot".equals(dMode) && !"reward".equals(dMode);
-        boolean forward = freeFlow || Math.abs(err) < (fleeing ? 110 : 80) || dAlignTicks > 10;
+        boolean forward = freeFlow || Math.abs(err) < (cruise ? 110 : 80) || dAlignTicks > 10;
         if (toGoal < 9 && Math.abs(err) > 60 && !fleeing) dOrbitTicks++;                // going round and round close to the goal (the turn is wider than the distance)
         else dOrbitTicks = Math.max(0, dOrbitTicks - 2);
         if (dOrbitTicks > 40) {
@@ -8713,7 +8828,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         // sprint all the time there is stamina (also through turns); only held back right before a sharp corner, when well off the
         // route, or when pointing the wrong way. Fleeing it keeps sprinting until the stamina is almost gone.
         boolean sprint = false;
-        boolean running = fleeing;
+        boolean running = cruise;
         boolean sprintOk = freeFlow
             ? (Math.abs(err) < 120 && crossTrack < 8 && !mover.horizontalCollision)
             : (Math.abs(err) < (running ? 60 : 35) && crossTrack < 6 && !mover.horizontalCollision && cornerDist > (running ? 3.0 : 6.0) && (running || toGoal > 10));
@@ -8736,13 +8851,23 @@ public class RadiantAlertClient implements ClientModInitializer {
 
         // Look where it is going: water (or lava) ahead along its actual heading is not allowed. Slow down, and when it is close
         // stop, back off and plan another way. (Skipped when it already stands in water: it has to get out.)
+        boolean waterNear = false;
         if (client.world != null && waterMatters && !wetAtFeet(client.world, base)) {
             double bpsNow = Math.hypot(mover.getVelocity().x, mover.getVelocity().z) * 20.0;
-            double wetD = wetDistance(client.world, base, bodyYaw, MathHelper.clamp(4.0 + bpsNow * 0.5, 4.0, 9.0));
+            double reachN = MathHelper.clamp(8.0 + bpsNow * 1.3, 8.0, 34.0);
+            double wetD = wetDistance(client.world, base, bodyYaw, reachN);
+            if (bpsNow > 3.0) {                                             // also the way it is actually sliding
+                float velYaw = (float) Math.toDegrees(Math.atan2(-mover.getVelocity().x, mover.getVelocity().z));
+                double w2 = wetDistance(client.world, base, velYaw, reachN);
+                if (w2 > 0 && (wetD < 0 || w2 < wetD)) wetD = w2;
+            }
             if (wetD > 0) {
+                waterNear = true;
                 sprint = false;
                 dSprinting = false;
-                if (wetD <= 2.0 && System.currentTimeMillis() - dWetLogAt > 2000) {       // about to go in: turn away (the swerve and the speed limit did the rest)
+                // lose speed in good time (and the server hears the keys a quarter of a second late)
+                if (bpsNow > Math.max(3.0, (wetD - 3.0 - bpsNow * 0.3) * 0.8)) forward = false;
+                if (wetD <= 3.0 + bpsNow * 0.25 && System.currentTimeMillis() - dWetLogAt > 1500) {       // too close: turn away on the spot
                     dWetLogAt = System.currentTimeMillis();
                     dNeedReplan = true;
                     dReplanIn = 0;
@@ -8762,7 +8887,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         // time for what is ahead - a wall, a tree, a sharp turn of the route - instead of running into it. Fleeing is not slowed.
         boolean wantForward = forward;
         dCapNow = 99;
-        if (mount != null && !fleeing) {
+        if (mount != null && !cruise) {
             double bpsC = Math.hypot(mover.getVelocity().x, mover.getVelocity().z) * 20.0;
             double vCap = 99;
             if (dAheadD > 0) vCap = Math.min(vCap, 4.0 + 0.62 * dAheadD);                   // clear for 10 blocks: 10 blocks a second
@@ -8783,7 +8908,7 @@ public class RadiantAlertClient implements ClientModInitializer {
         }
         long nowS = System.currentTimeMillis();
         if (sprint != dSprintOut) {                                                          // sprint is kept on or off for at least 1.2 s: no flicker
-            if (nowS - dSprintChangeAt < 1200 && forward && !dCoast) {
+            if (nowS - dSprintChangeAt < 1200 && forward && !dCoast && !waterNear) {
                 sprint = dSprintOut;
             } else {
                 dSprintOut = sprint;
@@ -9568,6 +9693,7 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private void hoopaTick(MinecraftClient client, ClientPlayerEntity player) {
+        if (stowCube(client, player)) return;                        // never holding the Zygarde Cube for the shoulder or the ride
         hTicks++;
         switch (hStage) {
             case SELECT -> {
@@ -10075,12 +10201,17 @@ public class RadiantAlertClient implements ClientModInitializer {
     }
 
     private static void appendToFile(String name, String line) {
-        try {
-            Path file = FabricLoader.getInstance().getGameDir().resolve(name);
-            Files.writeString(file, line + System.lineSeparator(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (IOException e) {
-            LOG.warn("RadiantAlert: could not write " + name, e);
-        }
+        LOG_IO.execute(() -> {
+            try {
+                Path file = FabricLoader.getInstance().getGameDir().resolve(name);
+                if (Files.exists(file) && Files.size(file) > 5_000_000L) {
+                    Files.move(file, file.resolveSibling(name + ".old"), StandardCopyOption.REPLACE_EXISTING);
+                }
+                Files.writeString(file, line + System.lineSeparator(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException e) {
+                LOG.warn("RadiantAlert: could not write " + name, e);
+            }
+        });
     }
 
     private static void say(MinecraftClient client, String text) {
